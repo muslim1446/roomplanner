@@ -1,0 +1,382 @@
+{
+  "room": {
+    "width_u": 7.0,
+    "length_u": 10.0,
+    "width_cm": 280.0,
+    "length_cm": 400.0,
+    "tile_cm": 40.0,
+    "area_m2": 11.2,
+    "occupied_m2": 5.4,
+    "open_floor_m2": 5.8,
+    "open_floor_pct": 51.8,
+    "origin_note": "(0, 0) at Alpha / Delta corner (bottom-left); X: 0 to 7 units (Left to Right), Y: 0 to 10 units (Bottom to Top)"
+  },
+  "fixed_features": {
+    "window_A": {
+      "id": "A",
+      "label": "Window A (Delta Wall, Flush to Charlie)",
+      "wall": "Delta (Left)",
+      "x0_u": 0.0,
+      "y0_u": 7.4,
+      "x1_u": 0.0,
+      "y1_u": 10.0,
+      "width_u": 2.6,
+      "width_cm": 104.0,
+      "sill_cm": 90.0,
+      "height_cm": 192.0,
+      "area_m2": 1.9968
+    },
+    "door_B": {
+      "id": "B",
+      "label": "Unused Bathroom Door B (Delta Wall, Closed)",
+      "wall": "Delta (Left)",
+      "x0_u": 0.0,
+      "y0_u": 4.9,
+      "x1_u": 0.0,
+      "y1_u": 7.1,
+      "width_u": 2.2,
+      "width_cm": 88.0,
+      "height_cm": 205.0,
+      "status": "Unused / Closed"
+    },
+    "door_C": {
+      "id": "C",
+      "label": "Main Entrance Door C (Alpha Wall, Inward-Left Swing)",
+      "wall": "Alpha (Bottom)",
+      "hinge_u": [
+        0.15,
+        0.0
+      ],
+      "latch_u": [
+        2.45,
+        0.0
+      ],
+      "width_u": 2.3,
+      "width_cm": 92.0,
+      "height_cm": 205.0,
+      "swing": "Inward-Left (toward Delta wall)"
+    },
+    "socket_D": {
+      "id": "D",
+      "label": "Sole Power Socket D (Alpha Wall)",
+      "wall": "Alpha (Bottom)",
+      "x_u": 2.65,
+      "y_u": 0.0,
+      "x_cm": 106.0,
+      "y_cm": 0.0
+    },
+    "fan_E": {
+      "id": "E",
+      "label": "Ceiling Fan E (Exact Geometric Center)",
+      "x_u": 3.5,
+      "y_u": 5.0,
+      "x_cm": 140.0,
+      "y_cm": 200.0,
+      "blade_diameter_cm": 142.0
+    }
+  },
+  "furniture": [
+    {
+      "id": "queen_bed",
+      "name": "Queen Bed (Malaysian Standard 152\u00d7190 cm)",
+      "short_label": "Queen Bed",
+      "category": "sleep",
+      "x0_u": 2.25,
+      "y0_u": 2.95,
+      "x1_u": 7.0,
+      "y1_u": 6.75,
+      "w_u": 4.75,
+      "h_u": 3.8,
+      "w_cm": 190.0,
+      "h_cm": 152.0,
+      "z_cm": 48.0,
+      "front_dir": "W",
+      "clearance_cm": 90.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 2.25,
+          "y_u": 2.95,
+          "x_cm": 90.0,
+          "y_cm": 118.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 7.0,
+          "y_u": 2.95,
+          "x_cm": 280.0,
+          "y_cm": 118.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 7.0,
+          "y_u": 6.75,
+          "x_cm": 280.0,
+          "y_cm": 270.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 2.25,
+          "y_u": 6.75,
+          "x_cm": 90.0,
+          "y_cm": 270.0
+        }
+      ],
+      "notes": "Headboard flush to Beta wall (East); feet face West toward open 90 cm Delta corridor (never facing wardrobes). Center sits 45.4 cm from Ceiling Fan E."
+    },
+    {
+      "id": "wardrobe_1",
+      "name": "Wardrobe 1: Books (180 cm Tall)",
+      "short_label": "W1 (Books)",
+      "category": "wardrobe_books",
+      "x0_u": 5.5,
+      "y0_u": 8.4,
+      "x1_u": 7.0,
+      "y1_u": 10.0,
+      "w_u": 1.5,
+      "h_u": 1.6,
+      "w_cm": 60.0,
+      "h_cm": 64.0,
+      "z_cm": 180.0,
+      "front_dir": "W",
+      "clearance_cm": 64.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 5.5,
+          "y_u": 8.4,
+          "x_cm": 220.0,
+          "y_cm": 336.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 7.0,
+          "y_u": 8.4,
+          "x_cm": 280.0,
+          "y_cm": 336.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 7.0,
+          "y_u": 10.0,
+          "x_cm": 280.0,
+          "y_cm": 400.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 5.5,
+          "y_u": 10.0,
+          "x_cm": 220.0,
+          "y_cm": 400.0
+        }
+      ],
+      "notes": "Top-right corner (Beta / Charlie), 220 cm from Window A and Bathroom Door B; protects paper books from dampness. 68 cm clear to Coffin cabinet."
+    },
+    {
+      "id": "wardrobe_2",
+      "name": "Wardrobe 2: Books (180 cm Tall)",
+      "short_label": "W2 (Books)",
+      "category": "wardrobe_books",
+      "x0_u": 5.5,
+      "y0_u": 6.8,
+      "x1_u": 7.0,
+      "y1_u": 8.4,
+      "w_u": 1.5,
+      "h_u": 1.6,
+      "w_cm": 60.0,
+      "h_cm": 64.0,
+      "z_cm": 180.0,
+      "front_dir": "W",
+      "clearance_cm": 64.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 5.5,
+          "y_u": 6.8,
+          "x_cm": 220.0,
+          "y_cm": 272.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 7.0,
+          "y_u": 6.8,
+          "x_cm": 280.0,
+          "y_cm": 272.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 7.0,
+          "y_u": 8.4,
+          "x_cm": 280.0,
+          "y_cm": 336.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 5.5,
+          "y_u": 8.4,
+          "x_cm": 220.0,
+          "y_cm": 336.0
+        }
+      ],
+      "notes": "Adjacent to Wardrobe 1 along dry Beta wall; structural load anchored along perimeter wall slab. Full 225 cm open dressing zone in front."
+    },
+    {
+      "id": "wardrobe_3",
+      "name": "Wardrobe 3: Clothing (180 cm Tall)",
+      "short_label": "W3 (Clothing)",
+      "category": "wardrobe_clothing",
+      "x0_u": 5.5,
+      "y0_u": 0.0,
+      "x1_u": 7.0,
+      "y1_u": 1.6,
+      "w_u": 1.5,
+      "h_u": 1.6,
+      "w_cm": 60.0,
+      "h_cm": 64.0,
+      "z_cm": 180.0,
+      "front_dir": "W",
+      "clearance_cm": 64.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 5.5,
+          "y_u": 0.0,
+          "x_cm": 220.0,
+          "y_cm": 0.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 7.0,
+          "y_u": 0.0,
+          "x_cm": 280.0,
+          "y_cm": 0.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 7.0,
+          "y_u": 1.6,
+          "x_cm": 280.0,
+          "y_cm": 64.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 5.5,
+          "y_u": 1.6,
+          "x_cm": 220.0,
+          "y_cm": 64.0
+        }
+      ],
+      "notes": "Bottom-right Beta / Alpha corner facing Left; keeps 65 cm clear aisle to Study Table and 54 cm side aisle to Bed."
+    },
+    {
+      "id": "study_table",
+      "name": "Japanese Wooden Study Table (Low Floor Desk)",
+      "short_label": "Study Table",
+      "category": "study",
+      "x0_u": 2.75,
+      "y0_u": 0.0,
+      "x1_u": 3.875,
+      "y1_u": 2.9,
+      "w_u": 1.125,
+      "h_u": 2.9,
+      "w_cm": 45.0,
+      "h_cm": 116.0,
+      "z_cm": 37.5,
+      "front_dir": "E",
+      "clearance_cm": 60.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 2.75,
+          "y_u": 0.0,
+          "x_cm": 110.0,
+          "y_cm": 0.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 3.875,
+          "y_u": 0.0,
+          "x_cm": 155.0,
+          "y_cm": 0.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 3.875,
+          "y_u": 2.9,
+          "x_cm": 155.0,
+          "y_cm": 116.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 2.75,
+          "y_u": 2.9,
+          "x_cm": 110.0,
+          "y_cm": 116.0
+        }
+      ],
+      "notes": "Height ~78% of bed height (37.5 cm). Flush to Alpha wall 4 cm from Socket D (zero cable trip hazard); 65 to 125 cm floor seating zone on Right side facing Left."
+    },
+    {
+      "id": "coffin_storage",
+      "name": "Coffin Front-Faced 2-Door Storage Cabinet",
+      "short_label": "Coffin Storage",
+      "category": "storage",
+      "x0_u": 0.3,
+      "y0_u": 8.5,
+      "x1_u": 3.8,
+      "y1_u": 10.0,
+      "w_u": 3.5,
+      "h_u": 1.5,
+      "w_cm": 140.0,
+      "h_cm": 60.0,
+      "z_cm": 44.0,
+      "front_dir": "S",
+      "clearance_cm": 70.0,
+      "corners": [
+        {
+          "label": "Foot 1 (BL)",
+          "x_u": 0.3,
+          "y_u": 8.5,
+          "x_cm": 12.0,
+          "y_cm": 340.0
+        },
+        {
+          "label": "Foot 2 (BR)",
+          "x_u": 3.8,
+          "y_u": 8.5,
+          "x_cm": 152.0,
+          "y_cm": 340.0
+        },
+        {
+          "label": "Foot 3 (TR)",
+          "x_u": 3.8,
+          "y_u": 10.0,
+          "x_cm": 152.0,
+          "y_cm": 400.0
+        },
+        {
+          "label": "Foot 4 (TL)",
+          "x_u": 0.3,
+          "y_u": 10.0,
+          "x_cm": 12.0,
+          "y_cm": 400.0
+        }
+      ],
+      "notes": "Horizontal orientation strictly maintained (140\u00d760 cm). Height ~92% of bed height (44 cm, well below 90 cm Window A sill). 12 cm gap from Delta wall moisture; 70 cm clear front swing."
+    }
+  ],
+  "engineering_metrics": {
+    "fan_to_bed_center_cm": 45.4,
+    "fan_to_study_table_cm": 142.2,
+    "delta_corridor_width_cm": 90.0,
+    "coffin_front_clearance_cm": 70.0,
+    "study_to_wardrobe3_aisle_cm": 65.0,
+    "book_wardrobe_moisture_buffer_cm": 220.0,
+    "socket_to_study_cable_cm": 4.0,
+    "ubbl_lighting_ratio_pct": 17.83,
+    "ubbl_ventilation_ratio_pct": 8.91,
+    "zero_overlaps": true,
+    "feet_avoid_wardrobes": true,
+    "door_c_left_swing_clear": true
+  }
+}

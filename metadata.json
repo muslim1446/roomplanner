@@ -1,0 +1,6 @@
+{
+  "name": "Spatial Physics Room Blueprint",
+  "description": "Verified spatial physics, thermodynamics, biology, and ergonomic room layout optimization with to-scale ceiling render and 2D Cartesian coordinate map.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
