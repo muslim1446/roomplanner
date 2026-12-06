@@ -309,6 +309,7 @@ function sanitizeFurniture(
     needsDaylight: asBool(raw.needsDaylight, false),
     avoidDirectGlare: asBool(raw.avoidDirectGlare, false),
     mustTouchWall: asBool(raw.mustTouchWall, false),
+    preferredWall: asOptionalEnum(raw.preferredWall, WALLS),
     avoidWetWall: asBool(raw.avoidWetWall, false),
     fitUnderWindowSill: asBool(raw.fitUnderWindowSill, false),
     beddingStyle: asOptionalEnum(raw.beddingStyle, BEDDING),

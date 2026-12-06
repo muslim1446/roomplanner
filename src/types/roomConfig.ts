@@ -157,6 +157,8 @@ export interface FurnitureRequestItem {
   needsDaylight: boolean;
   avoidDirectGlare: boolean;
   mustTouchWall: boolean;
+  /** Optional wall the piece should sit against. The solver falls back if impossible. */
+  preferredWall?: WallSide;
   avoidWetWall: boolean;
   fitUnderWindowSill: boolean;
   /** Optional bedding pattern if category === 'sleep' */

@@ -66,6 +66,36 @@ function bedSideClearanceCm(config: CustomRoomProjectConfig): number {
   return Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
 }
 
+function touchesWallSide(
+  rect: FurnitureSpec,
+  wall: 'top' | 'bottom' | 'left' | 'right',
+  W_u: number,
+  L_u: number
+): boolean {
+  if (wall === 'bottom') return rect.y0_u <= 0.05;
+  if (wall === 'top') return rect.y1_u >= L_u - 0.05;
+  if (wall === 'left') return rect.x0_u <= 0.05;
+  return rect.x1_u >= W_u - 0.05;
+}
+
+function respectsPreferredWall(
+  spec: FurnitureSpec,
+  req: FurnitureRequestItem,
+  W_u: number,
+  L_u: number
+): boolean {
+  if (!req.preferredWall) return true;
+  if (!touchesWallSide(spec, req.preferredWall, W_u, L_u)) return false;
+  if (req.category !== 'sleep') return true;
+  // For a bed, the preferred wall is the headboard wall, so the feet must
+  // point away from it. This prevents a bed "touching" the chosen wall with
+  // its foot end and calling the preference satisfied.
+  if (req.preferredWall === 'bottom') return spec.front_dir === 'N';
+  if (req.preferredWall === 'top') return spec.front_dir === 'S';
+  if (req.preferredWall === 'left') return spec.front_dir === 'E';
+  return spec.front_dir === 'W';
+}
+
 function bedZonesFit(
   bed: FurnitureSpec,
   placed: FurnitureSpec[],
@@ -293,6 +323,7 @@ function generateCandidateSlotsForItem(
           }
 
           const spec = makeFurnitureSpecFromRequest(req, x0, y0, ori.w, ori.h, frontDir, tile_cm);
+          if (!respectsPreferredWall(spec, req, W_u, L_u)) continue;
           if (
             !isPlacementRigidValid(
               spec,
@@ -536,7 +567,7 @@ function runBeamSearch(
     let slots = generateCandidateSlotsForItem(req, config, windows, doors, sockets, fans, pillars, stepU);
     // Fallback finer grid if zero slots found on wall-only constraints
     if (slots.length === 0) {
-      const relaxed = { ...req, mustTouchWall: false };
+      const relaxed = { ...req, mustTouchWall: false, preferredWall: undefined };
       slots = generateCandidateSlotsForItem(relaxed, config, windows, doors, sockets, fans, pillars, 0.25);
     }
     // Pre-sort slots by heuristic score (+ small deterministic diversity perturbation for #2-#5)
@@ -596,7 +627,7 @@ function runBeamSearch(
     if (nextBeam.length === 0) {
       // Rescue pass with relaxed wall preference if beam died due to tight packing
       for (const node of beam) {
-        const relaxedReq = { ...req, mustTouchWall: false, clearance_cm: Math.max(30, req.clearance_cm - 15) };
+        const relaxedReq = { ...req, mustTouchWall: false, preferredWall: undefined, clearance_cm: Math.max(30, req.clearance_cm - 15) };
         const rescueSlots = generateCandidateSlotsForItem(
           relaxedReq,
           config,

@@ -833,28 +833,23 @@ export default function App() {
               </>
             ) : (
               <section className="mx-auto max-w-4xl px-4 py-16 sm:px-6">
-                <div className="rounded-xl border border-red-200 bg-white p-6 text-[#111111]">
-                  <h2 className="text-lg font-bold text-red-700">
-                    Layout Geometry Needs Adjustment
+                <div className="rounded-xl border border-[#DFDFDF] bg-white p-6 text-[#111111]">
+                  <h2 className="text-lg font-bold text-[#111111]">
+                    {hasProject ? 'Layout Geometry Needs Adjustment' : 'No room plan yet'}
                   </h2>
                   <p className="mt-2 text-sm text-[#484848]">
-                    {solvedProject.failureReason ??
-                      'No valid overlap-free layout exists for the current room and furniture sizes.'}
+                    {hasProject
+                      ? solvedProject?.failureReason ??
+                        'No valid overlap-free layout exists for the current room and furniture sizes.'
+                      : 'Open the guided builder to enter your room measurements, openings, power points, and furniture. Your progress is saved as you go.'}
                   </p>
                   <div className="mt-5 flex flex-wrap gap-3">
                     <button
                       type="button"
-                      onClick={() => setActiveAppTab('builder')}
+                      onClick={handleOpenBuilder}
                       className="rounded-full bg-[#0058A3] px-5 py-2 text-xs font-bold text-white hover:bg-[#004F93]"
                     >
-                      Edit Room Settings
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleRestorePreserved}
-                      className="rounded-full border border-[#DFDFDF] bg-[#FAF7F0] px-5 py-2 text-xs font-bold text-[#111111] hover:border-[#111111]"
-                    >
-                      Restore 7 × 10 Room Template
+                      {hasProject ? 'Edit Room Settings' : 'Start the Guided Builder'}
                     </button>
                   </div>
                 </div>
@@ -867,11 +862,11 @@ export default function App() {
       <footer className="border-t border-[#DFDFDF] bg-white px-4 py-6 text-xs text-[#767676] sm:px-6">
         <div className="mx-auto flex max-w-7xl flex-col justify-between gap-2 sm:flex-row sm:items-center">
           <span>
-            Room Planner, {activeConfig.templateName} ({gridLabel})
+            Room Planner · {activeConfig.room.width_cm || '—'} × {activeConfig.room.length_cm || '—'} cm · {gridLabel}
           </span>
           <span className="tabular-nums">
-            Scale: 1.00 unit = {tileCm.toFixed(1)} cm, Origin (0, 0) {activeConfig.room.wallLabels.bottom} /{' '}
-            {activeConfig.room.wallLabels.left}
+            Floor module: {tileCm > 0 ? `${tileCm.toFixed(1)} cm` : 'not set'} · Origin (0, 0){' '}
+            {activeConfig.room.wallLabels.bottom} / {activeConfig.room.wallLabels.left}
           </span>
         </div>
       </footer>
