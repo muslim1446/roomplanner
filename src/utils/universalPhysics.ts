@@ -22,9 +22,14 @@ import {
   UniversalWallDoor,
   UniversalWallSocket,
   UniversalWallWindow,
+  bedSideAccessStatus,
   getClearanceBox,
-  minDistanceToPoint,
+  measureFrontClearanceCm,
+  rectDistanceCm,
+  rectIntersectsDoorSweep,
   rectsOverlap,
+  segmentIntersectsRect,
+  widestClearRunCm,
 } from './roomMath';
 
 export interface FeasibilityIssue {
@@ -69,6 +74,25 @@ function r1(n: number): number {
 
 function r2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+/** Cheap, side-effect-free gate used by the solver and UI before any 2-D math. */
+export function hasUsableRoomGeometry(config: CustomRoomProjectConfig): boolean {
+  const { width_cm, length_cm, ceiling_cm, tile_cm } = config.room;
+  return (
+    Number.isFinite(width_cm) &&
+    Number.isFinite(length_cm) &&
+    Number.isFinite(ceiling_cm) &&
+    Number.isFinite(tile_cm) &&
+    width_cm > 0 &&
+    length_cm > 0 &&
+    ceiling_cm > 0 &&
+    tile_cm > 0
+  );
+}
+
+function getCodeStandard(config: CustomRoomProjectConfig) {
+  return BUILDING_CODES[config.standards.codeStandard] ?? BUILDING_CODES.CUSTOM;
 }
 
 export function makeFourCorners(
@@ -127,23 +151,6 @@ export function makeFurnitureSpecFromRequest(
     needsPower: req.needsPower,
     moistureSensitivity: req.moistureSensitivity,
   };
-}
-
-function getDynamicClearanceBox(
-  item: FurnitureSpec,
-  tileCm: number
-): { x0_u: number; y0_u: number; x1_u: number; y1_u: number } {
-  const d = item.clearance_cm / tileCm;
-  if (item.front_dir === 'W') {
-    return { x0_u: item.x0_u - d, y0_u: item.y0_u, x1_u: item.x0_u, y1_u: item.y1_u };
-  }
-  if (item.front_dir === 'E') {
-    return { x0_u: item.x1_u, y0_u: item.y0_u, x1_u: item.x1_u + d, y1_u: item.y1_u };
-  }
-  if (item.front_dir === 'S') {
-    return { x0_u: item.x0_u, y0_u: item.y0_u - d, x1_u: item.x1_u, y1_u: item.y0_u };
-  }
-  return { x0_u: item.x0_u, y0_u: item.y1_u, x1_u: item.x1_u, y1_u: item.y1_u + d };
 }
 
 export function mapWallFeatureToRoomCoords(
@@ -239,6 +246,8 @@ export function convertConfigToUniversalFeatures(config: CustomRoomProjectConfig
   pillars: UniversalPillar[];
 } {
   const { width_cm, length_cm, tile_cm } = config.room;
+  const empty = { windows: [], doors: [], sockets: [], fans: [], acUnits: [], pillars: [] };
+  if (!hasUsableRoomGeometry(config)) return empty;
 
   const windows: UniversalWallWindow[] = config.windows.map((w) => {
     const coords = mapWallFeatureToRoomCoords(w.wall, w.offset_cm, w.width_cm, width_cm, length_cm, tile_cm);
@@ -337,7 +346,7 @@ export function convertConfigToUniversalFeatures(config: CustomRoomProjectConfig
 export function auditRoomFeasibility(config: CustomRoomProjectConfig): FeasibilityAudit {
   const issues: FeasibilityIssue[] = [];
   const { width_cm, length_cm, ceiling_cm, tile_cm } = config.room;
-  const code = BUILDING_CODES[config.standards.codeStandard];
+  const code = getCodeStandard(config);
   const roomAreaM2 = r2((width_cm * length_cm) / 10000);
   const totalFurnitureM2 = r2(
     config.furniture.reduce((sum, f) => sum + (f.width_cm * f.length_cm) / 10000, 0)
@@ -355,11 +364,19 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
     });
   }
 
-  if (tile_cm < 10 || tile_cm > 150) {
+  if (!Number.isFinite(tile_cm) || tile_cm <= 0) {
+    canSolve = false;
+    issues.push({
+      severity: 'error',
+      title: 'Floor Module Missing',
+      detail: 'The floor grid or module width must be greater than zero before geometry can be solved.',
+      fixHint: 'Choose the floor finish and enter its tile, plank, mat, or planning-grid module.',
+    });
+  } else if (tile_cm < 10 || tile_cm > 150) {
     issues.push({
       severity: 'warning',
-      title: 'Unusual Floor Tile / Step Size',
-      detail: `Grid step ${tile_cm} cm is outside standard 30 to 80 cm floor tiles.`,
+      title: 'Unusual Floor Module / Step Size',
+      detail: `Grid step ${tile_cm} cm is outside the usual 10 to 150 cm planning range.`,
     });
   }
 
@@ -399,6 +416,15 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
 
   for (const d of config.doors) {
     const wallLen = d.wall === 'top' || d.wall === 'bottom' ? width_cm : length_cm;
+    if (d.width_cm <= 0 || d.height_cm <= 0) {
+      canSolve = false;
+      issues.push({
+        severity: 'error',
+        title: `Door "${d.label || d.id}" Is Incomplete`,
+        detail: 'A door needs a real width and height before its swing can be protected.',
+        fixHint: 'Enter the measured door leaf width and opening height.',
+      });
+    }
     if (d.offset_cm < 0 || d.offset_cm + d.width_cm > wallLen + 0.5) {
       canSolve = false;
       issues.push({
@@ -413,6 +439,15 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
 
   for (const w of config.windows) {
     const wallLen = w.wall === 'top' || w.wall === 'bottom' ? width_cm : length_cm;
+    if (w.width_cm <= 0 || w.height_cm <= 0) {
+      canSolve = false;
+      issues.push({
+        severity: 'error',
+        title: `Window "${w.label || w.id}" Is Incomplete`,
+        detail: 'A window needs a real width and height for daylight and ventilation calculations.',
+        fixHint: 'Enter the measured window width, height, and sill height.',
+      });
+    }
     if (w.offset_cm < 0 || w.offset_cm + w.width_cm > wallLen + 0.5) {
       canSolve = false;
       issues.push({
@@ -443,7 +478,7 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
     issues.push({
       severity: 'warning',
       title: 'No Entrance Door Specified',
-      detail: 'Snake Tile Guide defaults to Bottom-Left origin (0,0) and no door swing exclusion arc is enforced.',
+      detail: 'No door swing is reserved. Add the entrance door so furniture is not planned inside its opening path.',
     });
   }
 
@@ -474,6 +509,16 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
 
   // Furniture physical fit checks
   for (const item of config.furniture) {
+    if (item.width_cm <= 0 || item.length_cm <= 0 || item.height_cm <= 0) {
+      canSolve = false;
+      issues.push({
+        severity: 'error',
+        title: `"${item.name || item.short_label || item.id}" Is Incomplete`,
+        detail: 'Every furniture piece needs a positive width, depth, and height.',
+        fixHint: 'Complete the three dimensions in the furniture editor.',
+      });
+      continue;
+    }
     const fitsNormal = item.width_cm <= width_cm + 0.5 && item.length_cm <= length_cm + 0.5;
     const fitsRotated =
       item.orientationLock === 'any' &&
@@ -530,8 +575,9 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
 }
 
 /**
- * Ray-casting check: tests if a point along a window is blocked from reaching the room center
- * by any furniture piece taller than the window sill.
+ * Sampled window access model. Rays leave the real window span at several
+ * inward angles and stop at the first tall furniture piece they hit. This is a
+ * geometric obstruction measure, not a distance-to-center proxy.
  */
 function computeWindowRayClearance(
   windows: UniversalWallWindow[],
@@ -544,45 +590,41 @@ function computeWindowRayClearance(
     return { windowUnobstructedPct: 0, lightPct: 0, ventPct: 0 };
   }
 
-  const targetX = roomW_u * 0.5;
-  const targetY = roomL_u * 0.5;
   let weightedClear = 0;
   let totalArea = 0;
   let totalLightArea = 0;
   let totalVentArea = 0;
+  const rayReach = Math.max(roomW_u, roomL_u) * 1.4;
+  const angleOffsets = [-1.05, -0.7, -0.35, 0, 0.35, 0.7, 1.05];
+  const widthSamples = 19;
 
   for (const win of windows) {
     const areaM2 = (win.width_cm * win.height_cm) / 10000;
-    const rays = 80;
+    const blockers = furniture.filter((f) => f.z_cm > win.sill_cm + 1e-6);
+    const inwardX = win.wall === 'left' ? 1 : win.wall === 'right' ? -1 : 0;
+    const inwardY = win.wall === 'bottom' ? 1 : win.wall === 'top' ? -1 : 0;
+    let rays = 0;
     let clearHits = 0;
-    const tallBlockers = furniture.filter((f) => f.z_cm > win.sill_cm);
 
-    for (let i = 0; i < rays; i++) {
-      const t = (i + 0.5) / rays;
+    for (let i = 0; i < widthSamples; i++) {
+      const t = i / (widthSamples - 1);
       const sx = win.x0_u + (win.x1_u - win.x0_u) * t;
       const sy = win.y0_u + (win.y1_u - win.y0_u) * t;
 
-      // Cast straight inward ~1.6 units plus diagonal toward room center
-      const nx = win.wall === 'left' ? 1 : win.wall === 'right' ? -1 : 0;
-      const ny = win.wall === 'bottom' ? 1 : win.wall === 'top' ? -1 : 0;
-
-      let blocked = false;
-      for (let s = 1; s <= 18; s++) {
-        const u = s / 18;
-        const px = sx + (nx * 1.4 + (targetX - sx) * 0.45) * u;
-        const py = sy + (ny * 1.4 + (targetY - sy) * 0.45) * u;
-        for (const item of tallBlockers) {
-          if (px >= item.x0_u && px <= item.x1_u && py >= item.y0_u && py <= item.y1_u) {
-            blocked = true;
-            break;
-          }
-        }
-        if (blocked) break;
+      for (const angle of angleOffsets) {
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        const dx = inwardX * cos - inwardY * sin;
+        const dy = inwardY * cos + inwardX * sin;
+        const ex = sx + dx * rayReach;
+        const ey = sy + dy * rayReach;
+        const blocked = blockers.some((item) => segmentIntersectsRect(sx, sy, ex, ey, item));
+        rays += 1;
+        if (!blocked) clearHits += 1;
       }
-      if (!blocked) clearHits += 1;
     }
 
-    const ratio = clearHits / rays;
+    const ratio = rays > 0 ? clearHits / rays : 0;
     weightedClear += ratio * areaM2;
     totalArea += areaM2;
     totalLightArea += areaM2 * ratio;
@@ -674,7 +716,7 @@ export function evaluateUniversalLayout(
   const W_u = r3(width_cm / tile_cm);
   const L_u = r3(length_cm / tile_cm);
   const roomAreaM2 = r2((width_cm * length_cm) / 10000);
-  const code = BUILDING_CODES[config.standards.codeStandard];
+  const code = getCodeStandard(config);
 
   const { windows, doors, sockets, fans, acUnits, pillars } = convertConfigToUniversalFeatures(config);
 
@@ -742,16 +784,25 @@ export function evaluateUniversalLayout(
   let allDoorsClear = true;
   for (const d of doors) {
     if (d.swing === 'inward_left' || d.swing === 'inward_right') {
-      const [hx, hy] = d.hinge_u;
-      const blockers = furniture.filter((f) => minDistanceToPoint(f, hx, hy) < d.width_u - 1e-4);
+      const blockers = furniture.filter((f) =>
+        rectIntersectsDoorSweep(f, {
+          wall: d.wall,
+          hinge_u: d.hinge_u,
+          latch_u: d.latch_u,
+          width_u: d.width_u,
+          swing: d.swing,
+        })
+      );
       if (blockers.length > 0) {
         allDoorsClear = false;
         violations.push({
           code: 'DOOR_C_BLOCKED',
           discipline: 'Physical Geometry',
           severity: 'critical',
-          title: `Blocks ${d.label} Swing Arc`,
-          detail: `${d.width_cm} cm door swing hits ${blockers.map((b) => b.short_label).join(', ')}.`,
+          title: `Blocks ${d.label} Swing Quadrant`,
+          detail: `${d.width_cm} cm ${d.swing.replace('_', ' ')} door leaf sweeps into ${blockers
+            .map((b) => b.short_label)
+            .join(', ')}.`,
           itemIds: blockers.map((b) => b.id),
         });
       }
@@ -782,7 +833,7 @@ export function evaluateUniversalLayout(
   // Clearance boxes
   for (const item of furniture) {
     if (item.category === 'sleep') continue;
-    const clr = getDynamicClearanceBox(item, tile_cm);
+    const clr = getClearanceBox(item, tile_cm);
     const outOfRoom =
       clr.x0_u < -1e-4 || clr.y0_u < -1e-4 || clr.x1_u > W_u + 1e-4 || clr.y1_u > L_u + 1e-4;
     const hitItem = furniture.some((o) => o.id !== item.id && rectsOverlap(clr, o));
@@ -880,6 +931,26 @@ export function evaluateUniversalLayout(
   let feetFaceWardrobe = false;
 
   if (bed) {
+    // A bed must be enterable in real life. A single sleeper needs one clear
+    // long side; two sleepers (or an explicit dual-access request) need both.
+    const requiredBedSides =
+      config.standards.occupantCount >= 2 || config.standards.requireDualBedSideAccess ? 2 : 1;
+    const sideClearanceCm = Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
+    const access = bedSideAccessStatus(bed, furniture, W_u, L_u, sideClearanceCm, tile_cm);
+    const clearSides = access.sides.filter((s) => s.clear).length;
+    if (clearSides < requiredBedSides) {
+      violations.push({
+        code: 'BED_SIDE_ACCESS_BLOCKED',
+        discipline: 'Physical Geometry',
+        severity: 'critical',
+        title: `Bed Side Access Blocked (${clearSides}/${requiredBedSides} clear)`,
+        detail: `A sleeper needs ${sideClearanceCm} cm beside the mattress. ${access.sides
+          .map((s) => `${s.side === 'minus' ? 'first' : 'second'} long side: ${s.reason}`)
+          .join('; ')}.`,
+        itemIds: [bed.id, ...access.sides.flatMap((s) => (s.clear ? [] : [bed.id]))],
+      });
+    }
+
     const bedCxCm = ((bed.x0_u + bed.x1_u) / 2) * tile_cm;
     const bedCyCm = ((bed.y0_u + bed.y1_u) / 2) * tile_cm;
     bedMoistureRhPct = evaluateLocalRh(bedCxCm, bedCyCm, config, doors, windows);
@@ -970,6 +1041,17 @@ export function evaluateUniversalLayout(
   let maxCordCm = 0;
   let deskLux = 420;
 
+  if (poweredItems.length > 0 && sockets.length === 0) {
+    violations.push({
+      code: 'CABLE_HAZARD',
+      discipline: 'Electrical Safety',
+      severity: 'critical',
+      title: 'Powered Item Without a Wall Socket',
+      detail: `${poweredItems.map((p) => p.short_label).join(', ')} need power, but the room has no outlet on record.`,
+      itemIds: poweredItems.map((p) => p.id),
+    });
+  }
+
   for (const p of poweredItems) {
     if (sockets.length > 0) {
       let bestSockCm = Infinity;
@@ -1003,16 +1085,16 @@ export function evaluateUniversalLayout(
         const wCx = ((w.x0_u + w.x1_u) / 2) * tile_cm;
         const wCy = ((w.y0_u + w.y1_u) / 2) * tile_cm;
         const distM = Math.max(0.35, Math.hypot(pCx - wCx, pCy - wCy) / 100);
-        // Check if tall item shades path from window to desk
-        const shaded = furniture.some(
-          (t) =>
-            t.id !== p.id &&
-            t.z_cm > 130 &&
-            t.x0_u <= Math.max(pCx, wCx) / tile_cm &&
-            t.x1_u >= Math.min(pCx, wCx) / tile_cm &&
-            t.y0_u <= Math.max(pCy, wCy) / tile_cm &&
-            t.y1_u >= Math.min(pCy, wCy) / tile_cm
-        );
+        const shaded = furniture.some((t) => {
+          if (t.id === p.id || t.z_cm <= 130) return false;
+          const deskUx = (p.x0_u + p.x1_u) / 2;
+          const deskUy = (p.y0_u + p.y1_u) / 2;
+          return [0.15, 0.35, 0.5, 0.65, 0.85].some((f) => {
+            const ux = w.x0_u + (w.x1_u - w.x0_u) * f;
+            const uy = w.y0_u + (w.y1_u - w.y0_u) * f;
+            return segmentIntersectsRect(ux, uy, deskUx, deskUy, t);
+          });
+        });
         const factor = shaded ? 0.14 : 1.0;
         lux += (config.standards.windowPeakLux * factor) / (1 + 2.6 * distM * distM);
       }
@@ -1079,6 +1161,48 @@ export function evaluateUniversalLayout(
         windows
       )
     : maxBookRhPct;
+
+  // Honest measured ergonomics, replacing width-minus-mattress guesses.
+  const widestPassageCm = widestClearRunCm(
+    furniture,
+    width_cm,
+    length_cm,
+    Math.max(2.5, tile_cm / 8)
+  );
+  const lowStorageFrontCm = lowStorage
+    ? measureFrontClearanceCm(
+        lowStorage,
+        furniture.filter((f) => f.id !== lowStorage.id),
+        W_u,
+        L_u,
+        tile_cm
+      )
+    : 0;
+  const studyItem = furniture.find((f) => f.category === 'study');
+  const wardrobeItems = furniture.filter(
+    (f) => f.category.includes('wardrobe') || f.category === 'bookshelf'
+  );
+  const studyWardrobeAisleCm =
+    studyItem && wardrobeItems.length > 0
+      ? r1(
+          Math.min(
+            ...wardrobeItems.map((w) => rectDistanceCm(studyItem, w, tile_cm))
+          )
+        )
+      : widestPassageCm;
+  const fanToStudyCm =
+    studyItem && fans.length > 0
+      ? r1(
+          Math.min(
+            ...fans.map((fan) =>
+              Math.hypot(
+                ((studyItem.x0_u + studyItem.x1_u) / 2) * tile_cm - fan.x_cm,
+                ((studyItem.y0_u + studyItem.y1_u) / 2) * tile_cm - fan.y_cm
+              )
+            )
+          )
+        )
+      : 0;
 
   const metrics: ExperimentMetrics = {
     scienceScore,
@@ -1249,10 +1373,10 @@ export function evaluateUniversalLayout(
     furniture,
     engineering_metrics: {
       fan_to_bed_center_cm: fanDistanceCm,
-      fan_to_study_table_cm: 0,
-      delta_corridor_width_cm: Math.max(0, r1(width_cm - (bed ? bed.w_cm : 100))),
-      coffin_front_clearance_cm: 70,
-      study_to_wardrobe3_aisle_cm: config.standards.corridorMin_cm,
+      fan_to_study_table_cm: fanToStudyCm,
+      delta_corridor_width_cm: widestPassageCm,
+      coffin_front_clearance_cm: lowStorageFrontCm,
+      study_to_wardrobe3_aisle_cm: studyWardrobeAisleCm,
       book_wardrobe_moisture_buffer_cm: minBookMoistureDistCm,
       socket_to_study_cable_cm: maxCordCm,
       ubbl_lighting_ratio_pct: lightPct,

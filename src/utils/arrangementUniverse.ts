@@ -4,8 +4,8 @@ import {
   FurnitureSpec,
   CornerCoord,
   rectsOverlap,
-  minDistanceToPoint,
   getClearanceBox,
+  rectIntersectsDoorSweep,
 } from './roomMath';
 import {
   APPROVED_ALTERNATES,
@@ -22,6 +22,7 @@ export type ViolationCode =
   | 'COLLISION'
   | 'DOOR_C_BLOCKED'
   | 'CLEARANCE_BLOCKED'
+  | 'BED_SIDE_ACCESS_BLOCKED'
   | 'WINDOW_A_BLOCKED'
   | 'BOOK_MOLD_RISK'
   | 'DAMP_BED_ZONE'
@@ -241,9 +242,15 @@ export function evaluateCuratedExperiment(record: CuratedExperimentRecord): Eval
     });
   }
 
-  const [hx, hy] = fixed_features.door_C.hinge_u;
+  const doorSweep = {
+    wall: fixed_features.door_C.wall,
+    hinge_u: fixed_features.door_C.hinge_u,
+    latch_u: fixed_features.door_C.latch_u,
+    width_u: fixed_features.door_C.width_u,
+    swing: fixed_features.door_C.swing,
+  };
   const doorBlockers = furniture
-    .filter((f) => minDistanceToPoint(f, hx, hy) < fixed_features.door_C.width_u - 1e-4)
+    .filter((f) => rectIntersectsDoorSweep(f, doorSweep))
     .map((f) => f.id);
   if (doorBlockers.length > 0) {
     violations.push({
@@ -251,14 +258,14 @@ export function evaluateCuratedExperiment(record: CuratedExperimentRecord): Eval
       discipline: 'Physical Geometry',
       severity: 'critical',
       title: 'Blocks Entrance Door C Swing',
-      detail: `Left-swinging Door C (92 cm arc) crashes into ${formatPieceIds(doorBlockers)}.`,
+      detail: `The real quarter-circle Door C swing (${fixed_features.door_C.width_cm} cm leaf) crashes into ${formatPieceIds(doorBlockers)}.`,
       itemIds: doorBlockers,
     });
   }
 
   for (const item of furniture) {
     if (item.id === 'queen_bed') continue;
-    const clr = getClearanceBox(item);
+    const clr = getClearanceBox(item, room.tile_cm);
     const outOfRoom =
       clr.x0_u < -1e-6 ||
       clr.y0_u < -1e-6 ||

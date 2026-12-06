@@ -514,7 +514,7 @@ export function measureFrontClearanceCm(
   let worst = maxCm;
 
   for (let i = 0; i < samples; i++) {
-    const f = samples === 1 ? 0.5 : i / (samples - 1);
+    const f = i / (samples - 1);
     const baseX = isVerticalFront
       ? dirX < 0
         ? item.x0_u
@@ -622,6 +622,7 @@ export function verifyLayoutIntegrity(data: RoomSolutionData): {
 } {
   const errors: string[] = [];
   const { room, furniture, fixed_features } = data;
+  const tileCm = validTileCm(room.tile_cm);
 
   for (const item of furniture) {
     if (
@@ -632,10 +633,16 @@ export function verifyLayoutIntegrity(data: RoomSolutionData): {
     ) {
       errors.push(`${item.id} exceeds room boundary`);
     }
-    const [hx, hy] = fixed_features.door_C.hinge_u;
-    const dist = minDistanceToPoint(item, hx, hy);
-    if (dist < fixed_features.door_C.width_u) {
-      errors.push(`${item.id} encroaches left-swinging Door C arc`);
+    if (
+      rectIntersectsDoorSweep(item, {
+        wall: fixed_features.door_C.wall,
+        hinge_u: fixed_features.door_C.hinge_u,
+        latch_u: fixed_features.door_C.latch_u,
+        width_u: fixed_features.door_C.width_u,
+        swing: fixed_features.door_C.swing,
+      })
+    ) {
+      errors.push(`${item.id} encroaches the real Door C swing quadrant`);
     }
     if (item.z_cm > fixed_features.window_A.sill_cm && item.x0_u < 0.5 && item.y1_u > fixed_features.window_A.y0_u) {
       errors.push(`${item.id} blocks Window A daylight/airflow`);
@@ -666,7 +673,7 @@ export function verifyLayoutIntegrity(data: RoomSolutionData): {
 
   for (const item of furniture) {
     if (item.id === 'queen_bed') continue;
-    const clr = getClearanceBox(item);
+    const clr = getClearanceBox(item, tileCm);
     for (const other of furniture) {
       if (other.id === item.id) continue;
       if (rectsOverlap(clr, other)) {

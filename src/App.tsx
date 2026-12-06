@@ -6,7 +6,6 @@ import {
   Compass,
   Download,
   Grid2x2,
-  RotateCcw,
   SlidersHorizontal,
   X,
 } from 'lucide-react';
@@ -20,19 +19,30 @@ import { RoomIntakeConfigurator } from './components/RoomIntakeConfigurator';
 import { BeddingPatternBar } from './components/BeddingPatternBar';
 import {
   BUILDING_CODES,
-  createPreservedMalaysiaTemplateConfig,
 } from './data/standardsDatabase';
 import type { BeddingStyle, CustomRoomProjectConfig } from './types/roomConfig';
 import { solveCustomRoomProject } from './utils/universalSolver';
+import { FLOOR_FINISH_LABELS, createBlankRoomConfig } from './utils/projectDefaults';
+import {
+  loadLastScreen,
+  loadProject,
+  saveLastScreen,
+  saveProject,
+} from './utils/projectPersistence';
 
-type AppTab = 'optimal' | 'universe' | 'builder';
+type AppTab = 'optimal' | 'universe';
 type ViewMode = 'split' | 'ceiling' | 'cartesian';
 type UnitMode = 'units' | 'cm';
 
 export default function App() {
-  const [activeConfig, setActiveConfig] = useState<CustomRoomProjectConfig>(() =>
-    createPreservedMalaysiaTemplateConfig()
-  );
+  const [activeConfig, setActiveConfig] = useState<CustomRoomProjectConfig>(() => {
+    return loadProject() ?? createBlankRoomConfig();
+  });
+  const [hasProject, setHasProject] = useState<boolean>(() => loadProject() !== null);
+  const [screen, setScreen] = useState<'builder' | 'results'>(() => {
+    const project = loadProject();
+    return project && loadLastScreen() === 'results' ? 'results' : 'builder';
+  });
   const [beddingPattern, setBeddingPattern] = useState<BeddingStyle>(
     () => activeConfig.furniture.find((f) => f.category === 'sleep')?.beddingStyle ?? 'minecraft'
   );
@@ -45,12 +55,15 @@ export default function App() {
   const [showMoistureDaylight, setShowMoistureDaylight] = useState<boolean>(false);
   const [unitMode, setUnitMode] = useState<UnitMode>('units');
 
-  const solvedProject = useMemo(() => solveCustomRoomProject(activeConfig), [activeConfig]);
-  const mainRank1 = solvedProject.mainRank1;
+  const solvedProject = useMemo(
+    () => (hasProject ? solveCustomRoomProject(activeConfig) : null),
+    [activeConfig, hasProject]
+  );
+  const mainRank1 = solvedProject?.mainRank1 ?? null;
   const activeLayout = mainRank1?.layout;
   const activeRoom = activeLayout?.room;
   const activeMetrics = mainRank1?.evaluated.metrics;
-  const activeCode = BUILDING_CODES[activeConfig.standards.codeStandard];
+  const activeCode = BUILDING_CODES[activeConfig.standards.codeStandard] ?? BUILDING_CODES.CUSTOM;
 
   const ceilingCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const cartesianSvgRef = useRef<SVGSVGElement | null>(null);
@@ -74,18 +87,25 @@ export default function App() {
       setBeddingPattern(nextBedStyle);
     }
     setActiveConfig(nextConfig);
+    setHasProject(true);
+    saveProject(nextConfig);
+    saveLastScreen('results');
+    setScreen('results');
     setSelectedId(null);
     setActiveAppTab('optimal');
     window.scrollTo({ top: 0, behavior: 'smooth' });
     return { ok: true, elapsedMs: solved.solveElapsedMs };
   }, []);
 
-  const handleRestorePreserved = useCallback(() => {
-    const restored = createPreservedMalaysiaTemplateConfig();
-    setActiveConfig(restored);
-    setBeddingPattern(
-      restored.furniture.find((f) => f.category === 'sleep')?.beddingStyle ?? 'minecraft'
-    );
+  const handleOpenBuilder = useCallback(() => {
+    saveLastScreen('builder');
+    setScreen('builder');
+    setSelectedId(null);
+  }, []);
+
+  const handleViewPlan = useCallback(() => {
+    saveLastScreen('results');
+    setScreen('results');
     setSelectedId(null);
   }, []);
 
@@ -95,10 +115,13 @@ export default function App() {
     const url = canvas.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    const slug = activeConfig.isPreservedTemplate ? 'preserved-7x10' : activeConfig.id;
-    a.download = `${slug}-image-1-${beddingPattern}-ceiling-view.png`;
+    const slug = (activeConfig.templateName || activeConfig.id || 'room-plan')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+    a.download = `${slug || 'room-plan'}-image-1-${beddingPattern}-ceiling-view.png`;
     a.click();
-  }, [activeConfig.id, activeConfig.isPreservedTemplate, beddingPattern]);
+  }, [activeConfig.id, activeConfig.templateName, beddingPattern]);
 
   const downloadCartesianPng = useCallback(() => {
     const svgEl = cartesianSvgRef.current;
@@ -125,14 +148,17 @@ export default function App() {
         const pngUrl = offscreen.toDataURL('image/png');
         const a = document.createElement('a');
         a.href = pngUrl;
-        const slug = activeConfig.isPreservedTemplate ? 'preserved-7x10' : activeConfig.id;
-        a.download = `${slug}-image-2-cartesian-map.png`;
+        const slug = (activeConfig.templateName || activeConfig.id || 'room-plan')
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '');
+        a.download = `${slug || 'room-plan'}-image-2-cartesian-map.png`;
         a.click();
       }
       URL.revokeObjectURL(url);
     };
     img.src = url;
-  }, [activeConfig.id, activeConfig.isPreservedTemplate]);
+  }, [activeConfig.id, activeConfig.templateName]);
 
   const jumpToOptimalSection = useCallback((sectionId: string) => {
     setActiveAppTab('optimal');
@@ -150,14 +176,28 @@ export default function App() {
       : null;
 
   const tileCm = activeRoom?.tile_cm ?? activeConfig.room.tile_cm;
-  const gridLabel = `${Number((activeConfig.room.width_cm / tileCm).toFixed(2))} × ${Number(
-    (activeConfig.room.length_cm / tileCm).toFixed(2)
-  )} Grid (${tileCm} × ${tileCm} cm)`;
+  const hasGrid = tileCm > 0 && activeConfig.room.width_cm > 0 && activeConfig.room.length_cm > 0;
+  const gridLabel = hasGrid
+    ? `${Number((activeConfig.room.width_cm / tileCm).toFixed(2))} × ${Number(
+        (activeConfig.room.length_cm / tileCm).toFixed(2)
+      )} ${FLOOR_FINISH_LABELS[activeConfig.room.floorFinish].toLowerCase()} grid (${tileCm} cm module)`
+    : 'Room measurements not set yet';
   const areaM2 =
     activeRoom?.area_m2 ??
     Number(((activeConfig.room.width_cm * activeConfig.room.length_cm) / 10000).toFixed(2));
 
   const collisionCount = mainRank1?.evaluated.overlaps.length ?? 0;
+
+  if (screen === 'builder') {
+    return (
+      <RoomIntakeConfigurator
+        currentConfig={activeConfig}
+        hasGeneratedPlan={hasProject}
+        onGenerateProject={handleGenerateProject}
+        onViewPlan={hasProject ? handleViewPlan : undefined}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F7F7F7] text-[#111111]">
@@ -271,9 +311,7 @@ export default function App() {
                   </span>
                 </div>
                 <h1 className="mt-2 max-w-3xl text-2xl font-bold tracking-[-0.025em] text-[#111111] sm:text-[32px] sm:leading-tight [text-wrap:balance]">
-                  {activeConfig.isPreservedTemplate
-                    ? 'Bedroom Floor Plan & Scaled Tile Guide'
-                    : `${activeConfig.templateName} Room Plan`}
+                  Your Room Plan &amp; Scaled Assembly Guide
                 </h1>
               </div>
 
@@ -345,29 +383,15 @@ export default function App() {
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={activeAppTab === 'builder'}
-                  onClick={() => setActiveAppTab('builder')}
-                  className={`inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-bold transition-colors whitespace-nowrap ${
-                    activeAppTab === 'builder'
-                      ? 'border-[#0058A3] bg-[#0058A3] text-white'
-                      : 'border-[#DFDFDF] bg-[#FAF7F0] text-[#111111] hover:border-[#0058A3]'
-                  }`}
+                  aria-selected={false}
+                  onClick={handleOpenBuilder}
+                  className="inline-flex items-center gap-2 rounded-full border border-[#DFDFDF] bg-[#FAF7F0] px-4 py-2 text-xs font-bold text-[#111111] transition-colors whitespace-nowrap hover:border-[#0058A3]"
                 >
                   <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  <span>Guided Room Builder</span>
+                  <span>Edit Room</span>
                 </button>
               </div>
 
-              {!activeConfig.isPreservedTemplate && (
-                <button
-                  type="button"
-                  onClick={handleRestorePreserved}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-[#DFDFDF] bg-white px-3.5 py-2 text-xs font-semibold text-[#484848] transition-colors hover:border-[#111111] hover:text-[#111111] whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Restore 7 × 10 Bedroom
-                </button>
-              )}
             </div>
           </div>
         </section>
@@ -380,18 +404,12 @@ export default function App() {
             exit={{ opacity: 0, y: -6 }}
             transition={{ duration: 0.2, ease: 'easeOut' }}
           >
-            {activeAppTab === 'builder' ? (
-              <RoomIntakeConfigurator
-                currentConfig={activeConfig}
-                onGenerateProject={handleGenerateProject}
-                onRestorePreserved={handleRestorePreserved}
-              />
-            ) : activeAppTab === 'universe' ? (
+            {activeAppTab === 'universe' ? (
               <PossibilityUniverseTab
                 rank1Metrics={activeMetrics}
-                approvedBlueprints={solvedProject.approvedAlternates}
-                badScienceBlueprints={solvedProject.badScienceSets}
-                roomLabel={`${activeConfig.templateName} (${activeConfig.room.width_cm}×${activeConfig.room.length_cm} cm)`}
+                approvedBlueprints={solvedProject?.approvedAlternates ?? []}
+                badScienceBlueprints={solvedProject?.badScienceSets ?? []}
+                roomLabel={`${activeConfig.room.width_cm} × ${activeConfig.room.length_cm} cm room`}
               />
             ) : activeLayout && mainRank1 ? (
               <>

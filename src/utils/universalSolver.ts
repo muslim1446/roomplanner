@@ -15,7 +15,9 @@ import {
   UniversalWallDoor,
   UniversalWallSocket,
   UniversalWallWindow,
-  minDistanceToPoint,
+  getBedSideAccessZones,
+  getClearanceBox,
+  rectIntersectsDoorSweep,
   rectsOverlap,
 } from './roomMath';
 import {
@@ -25,6 +27,7 @@ import {
   convertConfigToUniversalFeatures,
   evaluateLocalRh,
   evaluateUniversalLayout,
+  hasUsableRoomGeometry,
   isWallFootBlockedByWardrobe,
   makeFurnitureSpecFromRequest,
 } from './universalPhysics';
@@ -55,12 +58,34 @@ function r3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
-function getClearanceBoxLocal(item: FurnitureSpec, tileCm: number) {
-  const d = item.clearance_cm / tileCm;
-  if (item.front_dir === 'W') return { x0_u: item.x0_u - d, y0_u: item.y0_u, x1_u: item.x0_u, y1_u: item.y1_u };
-  if (item.front_dir === 'E') return { x0_u: item.x1_u, y0_u: item.y0_u, x1_u: item.x1_u + d, y1_u: item.y1_u };
-  if (item.front_dir === 'S') return { x0_u: item.x0_u, y0_u: item.y0_u - d, x1_u: item.x1_u, y1_u: item.y0_u };
-  return { x0_u: item.x0_u, y0_u: item.y1_u, x1_u: item.x1_u, y1_u: item.y1_u + d };
+function requiredBedSides(config: CustomRoomProjectConfig): number {
+  return config.standards.occupantCount >= 2 || config.standards.requireDualBedSideAccess ? 2 : 1;
+}
+
+function bedSideClearanceCm(config: CustomRoomProjectConfig): number {
+  return Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
+}
+
+function bedZonesFit(
+  bed: FurnitureSpec,
+  placed: FurnitureSpec[],
+  W_u: number,
+  L_u: number,
+  tileCm: number,
+  requiredSides: number,
+  clearanceCm: number
+): boolean {
+  const zones = getBedSideAccessZones(bed, clearanceCm, tileCm);
+  const usable = zones.filter(({ rect }) => {
+    const insideRoom =
+      rect.x0_u >= -1e-4 &&
+      rect.y0_u >= -1e-4 &&
+      rect.x1_u <= W_u + 1e-4 &&
+      rect.y1_u <= L_u + 1e-4;
+    if (!insideRoom) return false;
+    return !placed.some((p) => rectsOverlap(rect, p));
+  });
+  return usable.length >= requiredSides;
 }
 
 function isPlacementRigidValid(
@@ -70,7 +95,9 @@ function isPlacementRigidValid(
   L_u: number,
   tileCm: number,
   doors: UniversalWallDoor[],
-  pillars: { x0_u: number; y0_u: number; x1_u: number; y1_u: number }[]
+  pillars: { x0_u: number; y0_u: number; x1_u: number; y1_u: number }[],
+  requiredSides = 1,
+  sideClearanceCm = 50
 ): boolean {
   if (cand.x0_u < -1e-4 || cand.y0_u < -1e-4 || cand.x1_u > W_u + 1e-4 || cand.y1_u > L_u + 1e-4) {
     return false;
@@ -80,8 +107,17 @@ function isPlacementRigidValid(
   }
   for (const d of doors) {
     if (d.swing === 'inward_left' || d.swing === 'inward_right') {
-      const [hx, hy] = d.hinge_u;
-      if (minDistanceToPoint(cand, hx, hy) < d.width_u - 1e-3) return false;
+      if (
+        rectIntersectsDoorSweep(cand, {
+          wall: d.wall,
+          hinge_u: d.hinge_u,
+          latch_u: d.latch_u,
+          width_u: d.width_u,
+          swing: d.swing,
+        })
+      ) {
+        return false;
+      }
     } else if (d.swing === 'sliding' && d.role !== 'bathroom_ensuite') {
       const pad =
         d.wall === 'bottom'
@@ -95,8 +131,12 @@ function isPlacementRigidValid(
     }
   }
 
-  if (cand.category !== 'sleep') {
-    const clr = getClearanceBoxLocal(cand, tileCm);
+  if (cand.category === 'sleep') {
+    if (!bedZonesFit(cand, placed, W_u, L_u, tileCm, requiredSides, sideClearanceCm)) {
+      return false;
+    }
+  } else {
+    const clr = getClearanceBox(cand, tileCm);
     if (clr.x0_u < -1e-4 || clr.y0_u < -1e-4 || clr.x1_u > W_u + 1e-4 || clr.y1_u > L_u + 1e-4) {
       return false;
     }
@@ -108,7 +148,7 @@ function isPlacementRigidValid(
   for (const p of placed) {
     if (rectsOverlap(cand, p)) return false;
     if (p.category !== 'sleep') {
-      const pClr = getClearanceBoxLocal(p, tileCm);
+      const pClr = getClearanceBox(p, tileCm);
       if (rectsOverlap(cand, pClr)) return false;
     }
   }
@@ -253,7 +293,21 @@ function generateCandidateSlotsForItem(
           }
 
           const spec = makeFurnitureSpecFromRequest(req, x0, y0, ori.w, ori.h, frontDir, tile_cm);
-          if (!isPlacementRigidValid(spec, [], W_u, L_u, tile_cm, doors, pillars)) continue;
+          if (
+            !isPlacementRigidValid(
+              spec,
+              [],
+              W_u,
+              L_u,
+              tile_cm,
+              doors,
+              pillars,
+              requiredBedSides(config),
+              bedSideClearanceCm(config)
+            )
+          ) {
+            continue;
+          }
 
           const key = `${spec.x0_u.toFixed(2)}_${spec.y0_u.toFixed(2)}_${spec.w_u.toFixed(2)}_${spec.front_dir}`;
           if (!seen.has(key)) {
@@ -365,6 +419,17 @@ function scorePartialPlacement(
         if (blocked) s += 110;
       } else if (config.standards.avoidFeetFacingWardrobe && blocked) {
         s -= 110;
+      }
+    }
+
+    if (bed) {
+      const zones = getBedSideAccessZones(
+        bed,
+        bedSideClearanceCm(config),
+        tile_cm
+      );
+      if (zones.some(({ rect }) => rectsOverlap(cand, rect))) {
+        s -= 70;
       }
     }
   }
@@ -501,7 +566,21 @@ function runBeamSearch(
     for (const node of beam) {
       let expanded = 0;
       for (const cand of cands) {
-        if (!isPlacementRigidValid(cand, node.placed, W_u, L_u, tile_cm, doors, pillars)) continue;
+        if (
+          !isPlacementRigidValid(
+            cand,
+            node.placed,
+            W_u,
+            L_u,
+            tile_cm,
+            doors,
+            pillars,
+            requiredBedSides(config),
+            bedSideClearanceCm(config)
+          )
+        ) {
+          continue;
+        }
         const delta =
           scorePartialPlacement(cand, node.placed, config, windows, doors, sockets, fans, profile) +
           (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 14 : 0);
@@ -529,7 +608,19 @@ function runBeamSearch(
           0.25
         );
         for (const cand of rescueSlots) {
-          if (isPlacementRigidValid(cand, node.placed, W_u, L_u, tile_cm, doors, pillars)) {
+          if (
+            isPlacementRigidValid(
+              cand,
+              node.placed,
+              W_u,
+              L_u,
+              tile_cm,
+              doors,
+              pillars,
+              requiredBedSides(config),
+              bedSideClearanceCm(config)
+            )
+          ) {
             nextBeam.push({ placed: [...node.placed, cand], score: node.score - 25 });
             if (nextBeam.length >= 16) break;
           }
@@ -643,8 +734,12 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     const sols = runBeamSearch(config, 'optimal', bias, 28);
     for (const pl of sols.slice(0, 8)) {
       const res = evaluateUniversalLayout(config, pl, 1, 'approved', 'Candidate', '');
+      const hasPhysicalFault = res.evaluated.violations.some(
+        (v) => v.discipline === 'Physical Geometry'
+      );
       if (
         res.evaluated.overlaps.length === 0 &&
+        !hasPhysicalFault &&
         res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
       ) {
         rawApprovedPool.push({ placement: pl, evalResult: res });
@@ -669,10 +764,6 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
         selectedApproved.push(item);
       }
     }
-  }
-  // Duplicate best fallback only if literally 1 permutation fits in a tiny box room
-  while (selectedApproved.length > 0 && selectedApproved.length < 5) {
-    selectedApproved.push(selectedApproved[0]);
   }
 
   if (selectedApproved.length === 0) {
@@ -754,8 +845,12 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     const evaluated: { placement: FurnitureSpec[]; ev: ReturnType<typeof evaluateUniversalLayout> }[] = [];
     for (const pl of candidates.slice(0, 14)) {
       const ev = evaluateUniversalLayout(config, pl, idx + 1, 'bad_science', bp.title, bp.summary);
+      const hasPhysicalFault = ev.evaluated.violations.some(
+        (v) => v.discipline === 'Physical Geometry'
+      );
       if (
         ev.evaluated.overlaps.length === 0 &&
+        !hasPhysicalFault &&
         ev.evaluated.layout.engineering_metrics.door_c_left_swing_clear
       ) {
         evaluated.push({ placement: pl, ev });
