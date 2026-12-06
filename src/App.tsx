@@ -44,7 +44,7 @@ export default function App() {
     return project && loadLastScreen() === 'results' ? 'results' : 'builder';
   });
   const [beddingPattern, setBeddingPattern] = useState<BeddingStyle>(
-    () => activeConfig.furniture.find((f) => f.category === 'sleep')?.beddingStyle ?? 'minecraft'
+    () => activeConfig.furniture.find((f) => f.category === 'sleep')?.beddingStyle ?? 'plain'
   );
   const [activeAppTab, setActiveAppTab] = useState<AppTab>('optimal');
   const [viewMode, setViewMode] = useState<ViewMode>('split');

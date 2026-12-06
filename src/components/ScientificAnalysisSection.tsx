@@ -20,18 +20,13 @@ export const ScientificAnalysisSection: React.FC<ScientificAnalysisSectionProps>
     fanDistanceCm: m.fan_to_bed_center_cm,
     cordDistanceCm: m.socket_to_study_cable_cm,
     lightingPct: m.ubbl_lighting_ratio_pct,
-    thermodynamicsParagraph1:
-      'Ceiling Fan E (3.5, 5.0) blows downward across the center of the mattress. Placing the Queen bed at x = 2.25 to 7.00, y = 2.95 to 6.75 keeps the sleeping area 45.4 cm from the fan center for steady nighttime cooling.',
-    thermodynamicsParagraph2:
-      'Window A (104 × 192 cm, 1.997 m²) meets Malaysian By-Law 42(1) room area rules (11.2 m² vs 11.0 m² minimum) and By-Law 39(1) daylight (17.83% vs 10%) and airflow (8.91% vs 5%). Keeping all 180 cm wardrobes on the right Beta wall leaves the window side open so fresh air moves freely.',
-    biologyParagraph1:
-      'In humid Malaysian weather (80% to 90% outdoor humidity), books grow mold if stored where humidity stays above 65%. Putting the two book wardrobes in the driest far-right corner (Beta / Charlie, x = 5.50 to 7.00) keeps books 220 cm away from Bathroom Door B moisture and Window A rain splash.',
+    thermodynamicsParagraph1: `The plan keeps ${m.delta_corridor_width_cm} cm of measured circulation between furniture, so the sleeping area is not isolated from the door or the window.`,
+    thermodynamicsParagraph2: `The entered glazing provides ${m.ubbl_lighting_ratio_pct}% clear window area against the floor. Furniture is scored so tall storage does not wall off the daylight path.`,
+    biologyParagraph1: `Moisture-sensitive storage is kept ${m.book_wardrobe_moisture_buffer_cm} cm from the nearest recorded damp door or wet wall. The target is to keep stored paper below the room's chosen mould threshold.`,
     biologyParagraph2:
-      'The headboard sits against the right Beta wall so gentle morning light from Window A reaches the bed without direct afternoon glare or trapped heat. Keeping open floor space around the pillow lets stale air clear out overnight.',
-    ergonomicsParagraph1:
-      'Entrance Door C (92 cm wide, swings inward left from hinge 0.15, 0) opens into a clear 2.45 × 2.45 tile entry zone that connects straight to a 90 cm (2.25 tile) walkway along the left wall. Standing at the foot of the bed looks out into open room space rather than a tall wardrobe wall.',
-    ergonomicsParagraph2:
-      'Heavy book wardrobes rest along the solid Beta wall edge. The low Coffin cabinet (44 cm tall, 140 × 60 cm) tucks under Window A (90 cm sill) along the Charlie wall with a 12 cm back gap and 70 cm front space so both doors open cleanly. The Japanese study table sits 4 cm right of Socket D with 65 to 125 cm sitting space and zero loose floor cords.',
+      'The bed and storage are checked for breathing space around the pillow and for a usable path to the window, so air is not trapped behind tall furniture.',
+    ergonomicsParagraph1: `Every door swing is treated as a real quarter-disc, not a gap. The plan keeps at least ${m.delta_corridor_width_cm} cm of clear walking width where the room allows it.`,
+    ergonomicsParagraph2: `Powered items are scored against the nearest recorded socket; the widest measured cord run is ${m.socket_to_study_cable_cm} cm. Front clearance and wardrobe swing space are checked separately from the footprint itself.`,
   };
 
   return (

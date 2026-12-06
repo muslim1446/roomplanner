@@ -126,7 +126,7 @@ const SnakeRoomBoard: React.FC<{
         viewBox={`0 0 ${w} ${h}`}
         className="mx-auto w-full max-w-[320px] select-none"
         role="img"
-        aria-label={`Snake path tile map showing how to walk to the 4 feet of ${activeItem.title}`}
+        aria-label={`Snake path floor-module map showing how to walk to the 4 feet of ${activeItem.title}`}
       >
         <defs>
           <marker
@@ -373,12 +373,13 @@ export const SnakeTileGuide: React.FC<SnakeTileGuideProps> = ({
             id="snake-guide-heading"
             className="mt-1.5 text-2xl font-bold tracking-[-0.02em] text-[#111111] sm:text-3xl"
           >
-            Furniture by Furniture, Foot by Foot on the Floor Tiles
+            Furniture by Furniture, Foot by Foot on the Floor Modules
           </h2>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#484848] sm:text-base">
             Every furniture piece has <strong className="font-bold text-[#111111]">4 feet</strong>.
-            Follow the steps from the start corner, count the {tileCm} x {tileCm} cm floor tiles,
-            and match the corner of that tile.
+            Follow the steps from the start corner, count in {tileCm} cm planning modules, and match
+            the corresponding corner of the room grid. Your floor module may be a tile edge, a plank
+            width, a mat module, or a neutral concrete planning step.
           </p>
         </div>
 
@@ -446,13 +447,13 @@ export const SnakeTileGuide: React.FC<SnakeTileGuideProps> = ({
 
         <div className="flex flex-col items-center justify-center rounded-xl border border-[#DFDFDF] bg-white p-4 lg:col-span-4">
           <div className="mb-2 text-xs font-bold text-[#111111]">
-            Inside Any 1 Floor Tile ({tileCm} x {tileCm} cm)
+            Inside Any One {tileCm} cm Planning Module
           </div>
           <svg
             viewBox="0 0 260 155"
             className="w-full max-w-[260px]"
             role="img"
-            aria-label="Diagram of one square tile showing its four corners: Far-Left, Far-Right, Close-Left, and Close-Right"
+            aria-label="Diagram of one planning module showing its four corners: Far-Left, Far-Right, Close-Left, and Close-Right"
           >
             <rect
               x={75}
@@ -623,7 +624,7 @@ export const SnakeTileGuide: React.FC<SnakeTileGuideProps> = ({
                           </p>
 
                           <p className="text-sm leading-relaxed text-[#767676]">
-                            <span className="font-bold text-[#484848]">Exact Tile Spot: </span>
+                            <span className="font-bold text-[#484848]">Exact Module Spot: </span>
                             {foot.cornerDetails}
                           </p>
                         </div>

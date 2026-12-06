@@ -81,7 +81,7 @@ function describeCornerBadge(
   }
 
   if (horiz === 'Middle' && vert === 'Middle') {
-    return 'Near Center of Tile';
+    return 'Near Center of Module';
   }
   if (horiz === 'Middle') {
     return localY_cm === 0
@@ -111,43 +111,43 @@ function describeTileSpot(
   const mid = tileCm / 2;
   let xPart: string;
   if (localX_cm === 0) {
-    xPart = tileCol === 1 ? 'touching the Left wall' : 'right on the Left line of this tile';
+    xPart = tileCol === 1 ? 'touching the Left wall' : 'right on the Left edge of this module';
   } else if (Math.abs(localX_cm - tileCm) < 0.2) {
     xPart = 'touching the Right wall';
   } else if (Math.abs(localX_cm - mid) < 0.2) {
     xPart = `dead center left-to-right (${mid} cm across)`;
   } else if (localX_cm < mid) {
-    xPart = `${localX_cm} cm from the Left line`;
+    xPart = `${localX_cm} cm from the Left edge`;
   } else {
-    xPart = `${Math.round((tileCm - localX_cm) * 10) / 10} cm shy of the Right line`;
+    xPart = `${Math.round((tileCm - localX_cm) * 10) / 10} cm shy of the Right edge`;
   }
 
   let yPart: string;
   if (localY_cm === 0) {
-    yPart = tileRow === 1 ? 'touching the Close wall' : 'right on the Close line of this tile';
+    yPart = tileRow === 1 ? 'touching the Close wall' : 'right on the Close edge of this module';
   } else if (Math.abs(localY_cm - tileCm) < 0.2) {
     yPart = 'touching the Back wall';
   } else if (Math.abs(localY_cm - mid) < 0.2) {
-    yPart = `halfway up the tile (${mid} cm from Close edge)`;
+    yPart = `halfway up the module (${mid} cm from Close edge)`;
   } else if (localY_cm < mid) {
-    yPart = `${localY_cm} cm up from the Close line`;
+    yPart = `${localY_cm} cm up from the Close edge`;
   } else {
-    yPart = `${Math.round((tileCm - localY_cm) * 10) / 10} cm shy of the Far line`;
+    yPart = `${Math.round((tileCm - localY_cm) * 10) / 10} cm shy of the Far edge`;
   }
 
-  return `Inside Tile (Column ${tileCol}, Row ${tileRow}): ${xPart}, and ${yPart}.`;
+  return `Inside Module (Column ${tileCol}, Row ${tileRow}): ${xPart}, and ${yPart}.`;
 }
 
-function formatTilesAndCm(units: number, tileCm = 40): string {
+function formatModulesAndCm(units: number, tileCm = 40): string {
   const whole = Math.floor(units + 1e-6);
   const remCm = Math.round((units - whole) * tileCm);
   if (remCm === 0) {
-    return `${whole} full ${whole === 1 ? 'tile' : 'tiles'}`;
+    return `${whole} full ${whole === 1 ? 'module' : 'modules'}`;
   }
   if (whole === 0) {
     return `${remCm} cm`;
   }
-  return `${whole} full ${whole === 1 ? 'tile' : 'tiles'} + ${remCm} cm`;
+  return `${whole} full ${whole === 1 ? 'module' : 'modules'} + ${remCm} cm`;
 }
 
 const PLAIN_TITLES: Record<
@@ -212,12 +212,12 @@ function buildFootSnakeMove(
   if (footIdx === 1) {
     const forwardStep =
       item.y0_u <= 1e-4
-        ? 'Stay right at the Close wall (0 tiles Forward)'
-        : `Go Straight Ahead (vertical) ${formatTilesAndCm(item.y0_u, tileCm)}`;
+        ? 'Stay right at the Close wall (0 modules Forward)'
+        : `Go Straight Ahead (vertical) ${formatModulesAndCm(item.y0_u, tileCm)}`;
     const rightStep =
       item.x0_u <= 1e-4
         ? 'Stay touching the Left wall'
-        : `Turn Right (horizontal) and go ${formatTilesAndCm(item.x0_u, tileCm)}`;
+        : `Turn Right (horizontal) and go ${formatModulesAndCm(item.x0_u, tileCm)}`;
 
     return {
       snakeDirection: 'start-then-right',
@@ -226,7 +226,7 @@ function buildFootSnakeMove(
   }
 
   if (footIdx === 2) {
-    const rightDist = formatTilesAndCm(item.w_u, tileCm);
+    const rightDist = formatModulesAndCm(item.w_u, tileCm);
     const wallNote =
       item.x1_u >= room.width_u - 1e-4 ? ' until you touch the Right wall' : '';
     return {
@@ -236,7 +236,7 @@ function buildFootSnakeMove(
   }
 
   if (footIdx === 3) {
-    const fwdDist = formatTilesAndCm(item.h_u, tileCm);
+    const fwdDist = formatModulesAndCm(item.h_u, tileCm);
     const wallNote =
       item.y1_u >= room.length_u - 1e-4 ? ' until you touch the Back wall' : '';
     return {
@@ -245,7 +245,7 @@ function buildFootSnakeMove(
     };
   }
 
-  const leftDist = formatTilesAndCm(item.w_u, tileCm);
+  const leftDist = formatModulesAndCm(item.w_u, tileCm);
   return {
     snakeDirection: 'left',
     snakeMove: `From Foot 3, slide straight Left (horizontal) ${leftDist} (${item.w_cm} cm), lining up directly ahead of Foot 1.`,
