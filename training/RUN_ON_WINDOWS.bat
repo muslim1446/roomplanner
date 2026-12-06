@@ -9,36 +9,40 @@ echo ============================================================
 echo.
 
 python --version >nul 2>&1
-if errorlevel 1 (
-    py -3 --version >nul 2>&1
-    if errorlevel 1 (
-        echo [!] Python was not found on this PC.
-        echo     1. Open https://www.python.org/downloads/
-        echo     2. Download Python 3 and tick "Add python.exe to PATH" during install.
-        echo     3. Double-click this file again!
-        pause
-        exit /b 1
-    ) else (
-        set PY_CMD=py -3
-    )
-) else (
-    set PY_CMD=python
+if not errorlevel 1 (
+    set "PY_CMD=python"
+    goto check_numpy
 )
 
-echo Checking required math package (numpy)...
+py -3 --version >nul 2>&1
+if not errorlevel 1 (
+    set "PY_CMD=py -3"
+    goto check_numpy
+)
+
+echo [!] Python was not found on this PC.
+echo     1. Open https://www.python.org/downloads/
+echo     2. Download Python 3 and tick "Add python.exe to PATH" during install.
+echo     3. Double-click this file again!
+pause
+exit /b 1
+
+:check_numpy
+echo Checking required math package ^(numpy^)...
 %PY_CMD% -c "import numpy" >nul 2>&1
+if not errorlevel 1 goto run_training
+
+echo Installing numpy ^(small ~35 MB download, one time only^)...
+%PY_CMD% -m pip install --user numpy
 if errorlevel 1 (
-    echo Installing numpy (small ~35 MB download, one time only)...
-    %PY_CMD% -m pip install --user numpy
-    if errorlevel 1 (
-        echo [!] Could not install numpy automatically. Check your internet connection.
-        pause
-        exit /b 1
-    )
+    echo [!] Could not install numpy automatically. Check your internet connection.
+    pause
+    exit /b 1
 )
 
+:run_training
 echo.
-echo Starting training now (usually takes ~45 to 90 seconds)...
+echo Starting training now ^(usually takes ~45 to 90 seconds^)...
 echo Your browser and laptop will stay smooth while this runs.
 echo.
 %PY_CMD% train_spatial_ai.py --output spatial_civilization_ai.json
