@@ -9,11 +9,18 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import { BUILDING_CODES, CLIMATE_PRESETS } from '../../data/standardsDatabase';
 import type { CustomRoomProjectConfig } from '../../types/roomConfig';
 import { FLOOR_FINISH_LABELS, getRoomReadiness } from '../../utils/projectDefaults';
 import type { FeasibilityAudit, FeasibilityIssue } from '../../utils/universalPhysics';
+import {
+  getCivilNetRuntimeInfo,
+  resetCivilNetToBuiltin,
+  setCustomCivilNetWeights,
+  validateCivilNetWeightsJSON,
+} from '../../utils/civilNetAI';
 import type { GuideStep } from './guideTypes';
 import { STEP_META } from './guideTypes';
 import { MetricCard, SectionHeading, floorModuleSummary, round1 } from './guideUi';
@@ -29,6 +36,8 @@ interface ReviewStepProps {
   onViewPlan?: () => void;
   onStartOver: () => void;
   goToStep: (step: GuideStep) => void;
+  onAiWeightsChanged?: () => void;
+  notify?: (message: string) => void;
 }
 
 function blockerStep(blocker: string): GuideStep {
@@ -92,8 +101,41 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   onViewPlan,
   onStartOver,
   goToStep,
+  onAiWeightsChanged,
+  notify,
 }) => {
   const [confirmStartOver, setConfirmStartOver] = useState(false);
+  const [hasCustomWeights, setHasCustomWeights] = useState<boolean>(
+    () => getCivilNetRuntimeInfo().source === 'laptop_trained'
+  );
+  const fileInputRef = React.useRef<HTMLInputElement | null>(null);
+
+  const handleUploadWeightsFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!validateCivilNetWeightsJSON(parsed)) {
+        notify?.('That file does not match spatial_civilization_ai.json format.');
+        return;
+      }
+      setCustomCivilNetWeights(parsed);
+      setHasCustomWeights(true);
+      onAiWeightsChanged?.();
+      notify?.('Laptop-trained AI model loaded in your browser.');
+    } catch {
+      notify?.('Could not read that JSON file. Choose spatial_civilization_ai.json.');
+    }
+  };
+
+  const handleResetWeights = () => {
+    resetCivilNetToBuiltin();
+    setHasCustomWeights(false);
+    onAiWeightsChanged?.();
+    notify?.('Switched back to built-in spatial model.');
+  };
 
   const readiness = useMemo(() => getRoomReadiness(draft), [draft]);
   const buildReady = readiness.ready && audit.canSolve;
@@ -362,6 +404,38 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
           Tip: if the first build feels tight, try a smaller bed, remove a secondary piece, or widen
           the walkway before changing structural measurements. The draft autosaves after every edit.
         </p>
+
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#EFEFEF] pt-3">
+          <div className="text-[11px] text-[#767676]">
+            Optional: load <span className="font-semibold text-[#111111]">spatial_civilization_ai.json</span> trained on your laptop. Runs locally in this browser.
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={handleUploadWeightsFile}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-[#DFDFDF] bg-[#FAF7F0] px-3.5 py-1.5 text-xs font-bold text-[#111111] transition-colors hover:border-[#0058A3] hover:text-[#0058A3]"
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              {hasCustomWeights ? 'Replace AI file' : 'Load AI file (.json)'}
+            </button>
+            {hasCustomWeights && (
+              <button
+                type="button"
+                onClick={handleResetWeights}
+                className="rounded-full border border-[#DFDFDF] bg-white px-3 py-1.5 text-xs font-semibold text-[#484848] hover:border-[#111111] hover:text-[#111111]"
+              >
+                Use built-in
+              </button>
+            )}
+          </div>
+        </div>
       </section>
 
       <section className="border-t border-[#EFEFEF] pt-5">

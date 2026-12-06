@@ -31,6 +31,12 @@ import {
   isWallFootBlockedByWardrobe,
   makeFurnitureSpecFromRequest,
 } from './universalPhysics';
+import {
+  analyzeHumanWalkability,
+  getHumanOrientationChoices,
+  isHumanWallBackedPose,
+} from './humanCirculation';
+import { scoreCandidateWithCivilNet } from './civilNetAI';
 
 export interface SolvedProjectResult {
   config: CustomRoomProjectConfig;
@@ -54,6 +60,20 @@ type ScoreProfile =
   | 'sabotage_thermal'
   | 'sabotage_glare_cord';
 
+type OrderingStrategy = 'sleep_first' | 'largest_first' | 'tall_storage_first' | 'window_power_first';
+
+interface SolverConstraintProfile {
+  relaxPreferredWall: boolean;
+  relaxMustTouchWallNonTall: boolean;
+  relaxMustTouchWallAll: boolean;
+  clearanceScale: number;
+  minClearanceCapCm: number;
+  bedSideClearanceCm: number;
+  minHumanWidthCm: number;
+  gridStepU: number;
+  label: string;
+}
+
 function r3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
@@ -62,7 +82,7 @@ function requiredBedSides(config: CustomRoomProjectConfig): number {
   return config.standards.occupantCount >= 2 || config.standards.requireDualBedSideAccess ? 2 : 1;
 }
 
-function bedSideClearanceCm(config: CustomRoomProjectConfig): number {
+function defaultBedSideClearanceCm(config: CustomRoomProjectConfig): number {
   return Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
 }
 
@@ -72,10 +92,10 @@ function touchesWallSide(
   W_u: number,
   L_u: number
 ): boolean {
-  if (wall === 'bottom') return rect.y0_u <= 0.05;
-  if (wall === 'top') return rect.y1_u >= L_u - 0.05;
-  if (wall === 'left') return rect.x0_u <= 0.05;
-  return rect.x1_u >= W_u - 0.05;
+  if (wall === 'bottom') return rect.y0_u <= 0.08;
+  if (wall === 'top') return rect.y1_u >= L_u - 0.08;
+  if (wall === 'left') return rect.x0_u <= 0.08;
+  return rect.x1_u >= W_u - 0.08;
 }
 
 function respectsPreferredWall(
@@ -86,10 +106,6 @@ function respectsPreferredWall(
 ): boolean {
   if (!req.preferredWall) return true;
   if (!touchesWallSide(spec, req.preferredWall, W_u, L_u)) return false;
-  if (req.category !== 'sleep') return true;
-  // For a bed, the preferred wall is the headboard wall, so the feet must
-  // point away from it. This prevents a bed "touching" the chosen wall with
-  // its foot end and calling the preference satisfied.
   if (req.preferredWall === 'bottom') return spec.front_dir === 'N';
   if (req.preferredWall === 'top') return spec.front_dir === 'S';
   if (req.preferredWall === 'left') return spec.front_dir === 'E';
@@ -165,7 +181,7 @@ function isPlacementRigidValid(
     if (!bedZonesFit(cand, placed, W_u, L_u, tileCm, requiredSides, sideClearanceCm)) {
       return false;
     }
-  } else {
+  } else if (cand.clearance_cm > 0) {
     const clr = getClearanceBox(cand, tileCm);
     if (clr.x0_u < -1e-4 || clr.y0_u < -1e-4 || clr.x1_u > W_u + 1e-4 || clr.y1_u > L_u + 1e-4) {
       return false;
@@ -177,7 +193,7 @@ function isPlacementRigidValid(
 
   for (const p of placed) {
     if (rectsOverlap(cand, p)) return false;
-    if (p.category !== 'sleep') {
+    if (p.category !== 'sleep' && p.clearance_cm > 0) {
       const pClr = getClearanceBox(p, tileCm);
       if (rectsOverlap(cand, pClr)) return false;
     }
@@ -186,143 +202,192 @@ function isPlacementRigidValid(
   return true;
 }
 
-function generateCandidateSlotsForItem(
+function adaptRequestForTier(
   req: FurnitureRequestItem,
+  tier: SolverConstraintProfile
+): FurnitureRequestItem {
+  const isTallOrBed =
+    req.category === 'sleep' ||
+    req.category === 'wardrobe_books' ||
+    req.category === 'wardrobe_clothing' ||
+    req.category === 'bookshelf' ||
+    req.height_cm >= 140;
+
+  let mustTouchWall = req.mustTouchWall;
+  if (tier.relaxMustTouchWallAll) {
+    mustTouchWall = false;
+  } else if (tier.relaxMustTouchWallNonTall && !isTallOrBed) {
+    mustTouchWall = false;
+  }
+
+  const scaledClearance =
+    req.clearance_cm <= 0
+      ? 0
+      : Math.max(
+          Math.min(req.clearance_cm, tier.minClearanceCapCm),
+          Math.round(req.clearance_cm * tier.clearanceScale)
+        );
+
+  return {
+    ...req,
+    preferredWall: tier.relaxPreferredWall ? undefined : req.preferredWall,
+    mustTouchWall,
+    clearance_cm: scaledClearance,
+  };
+}
+
+function generateCandidateSlotsForItem(
+  rawReq: FurnitureRequestItem,
   config: CustomRoomProjectConfig,
   windows: UniversalWallWindow[],
   doors: UniversalWallDoor[],
   sockets: UniversalWallSocket[],
   fans: { x_u: number; y_u: number }[],
   pillars: { x0_u: number; y0_u: number; x1_u: number; y1_u: number }[],
-  gridStepU: number
+  tier: SolverConstraintProfile,
+  dynamicPlaced: FurnitureSpec[] = []
 ): FurnitureSpec[] {
+  const req = adaptRequestForTier(rawReq, tier);
   const { width_cm, length_cm, tile_cm } = config.room;
   const W_u = r3(width_cm / tile_cm);
   const L_u = r3(length_cm / tile_cm);
 
-  const wNorm = r3(req.width_cm / tile_cm);
-  const hNorm = r3(req.length_cm / tile_cm);
+  const orientChoices = getHumanOrientationChoices(req, tile_cm);
 
-  // Orientation permutations:
-  // If req is Bed/Wardrobe/Desk, natural widths vs rotated lengths
-  interface OrientChoice {
-    w: number;
-    h: number;
-    frontDirs: ('N' | 'S' | 'E' | 'W')[];
-  }
-  const orientChoices: OrientChoice[] = [];
+  const xAnchorsBase = new Set<number>([0, 0.25, 0.5, W_u]);
+  const yAnchorsBase = new Set<number>([0, 0.25, 0.5, L_u]);
 
-  if (req.category === 'sleep') {
-    // When horizontal (length along X): w=hNorm (length), h=wNorm (width), head East (front W) or West (front E)
-    if (req.orientationLock !== 'vertical_only') {
-      orientChoices.push({ w: hNorm, h: wNorm, frontDirs: ['W', 'E'] });
-    }
-    if (req.orientationLock !== 'horizontal_only') {
-      orientChoices.push({ w: wNorm, h: hNorm, frontDirs: ['S', 'N'] });
-    }
-  } else {
-    if (req.orientationLock !== 'vertical_only') {
-      orientChoices.push({ w: wNorm, h: hNorm, frontDirs: ['S', 'N'] });
-    }
-    if (req.orientationLock !== 'horizontal_only') {
-      orientChoices.push({ w: hNorm, h: wNorm, frontDirs: ['W', 'E'] });
-    }
-  }
-
-  const xAnchorsBase = new Set<number>([0, 0.25, 0.3, 0.5, W_u]);
-  const yAnchorsBase = new Set<number>([0, 0.25, 0.3, 0.5, L_u]);
+  // Add side-access clearance offsets so a bed can snap cleanly one walkway away from walls
+  const bedSideU = r3(tier.bedSideClearanceCm / tile_cm);
+  xAnchorsBase.add(bedSideU);
+  if (W_u - bedSideU > 0) xAnchorsBase.add(r3(W_u - bedSideU));
+  yAnchorsBase.add(bedSideU);
+  if (L_u - bedSideU > 0) yAnchorsBase.add(r3(L_u - bedSideU));
 
   for (const d of doors) {
+    const swingMarginU = d.swing === 'inward_left' || d.swing === 'inward_right' ? d.width_u + 0.05 : 0.1;
     if (d.wall === 'bottom' || d.wall === 'top') {
       xAnchorsBase.add(r3(d.x0_u));
       xAnchorsBase.add(r3(d.x1_u));
       xAnchorsBase.add(r3(d.x1_u + 0.1));
+      if (d.wall === 'bottom') yAnchorsBase.add(r3(swingMarginU));
+      if (d.wall === 'top') yAnchorsBase.add(r3(Math.max(0, L_u - swingMarginU)));
     } else {
       yAnchorsBase.add(r3(d.y0_u));
       yAnchorsBase.add(r3(d.y1_u));
       yAnchorsBase.add(r3(d.y1_u + 0.1));
+      if (d.wall === 'left') xAnchorsBase.add(r3(swingMarginU));
+      if (d.wall === 'right') xAnchorsBase.add(r3(Math.max(0, W_u - swingMarginU)));
     }
   }
   for (const w of windows) {
     if (w.wall === 'bottom' || w.wall === 'top') {
       xAnchorsBase.add(r3(w.x0_u));
       xAnchorsBase.add(r3(w.x1_u));
+      xAnchorsBase.add(r3((w.x0_u + w.x1_u) / 2));
     } else {
       yAnchorsBase.add(r3(w.y0_u));
       yAnchorsBase.add(r3(w.y1_u));
+      yAnchorsBase.add(r3((w.y0_u + w.y1_u) / 2));
     }
   }
   for (const s of sockets) {
     if (s.wall === 'bottom' || s.wall === 'top') {
       xAnchorsBase.add(r3(s.x_u + 0.1));
       xAnchorsBase.add(r3(s.x_u));
+      xAnchorsBase.add(r3(Math.max(0, s.x_u - 0.1)));
     } else {
       yAnchorsBase.add(r3(s.y_u + 0.1));
       yAnchorsBase.add(r3(s.y_u));
+      yAnchorsBase.add(r3(Math.max(0, s.y_u - 0.1)));
     }
   }
+  for (const pil of pillars) {
+    xAnchorsBase.add(r3(pil.x0_u));
+    xAnchorsBase.add(r3(pil.x1_u));
+    yAnchorsBase.add(r3(pil.y0_u));
+    yAnchorsBase.add(r3(pil.y1_u));
+  }
+  // Dynamic neighbor-flush & walkway-offset snapping against already placed items
+  for (const p of dynamicPlaced) {
+    xAnchorsBase.add(r3(p.x0_u));
+    xAnchorsBase.add(r3(p.x1_u));
+    xAnchorsBase.add(r3(p.x1_u + bedSideU));
+    xAnchorsBase.add(r3(Math.max(0, p.x0_u - bedSideU)));
+    yAnchorsBase.add(r3(p.y0_u));
+    yAnchorsBase.add(r3(p.y1_u));
+    yAnchorsBase.add(r3(p.y1_u + bedSideU));
+    yAnchorsBase.add(r3(Math.max(0, p.y0_u - bedSideU)));
+  }
 
-  for (let gx = 0; gx <= W_u + 1e-4; gx += gridStepU) {
+  for (let gx = 0; gx <= W_u + 1e-4; gx += tier.gridStepU) {
     xAnchorsBase.add(r3(gx));
   }
-  for (let gy = 0; gy <= L_u + 1e-4; gy += gridStepU) {
+  for (let gy = 0; gy <= L_u + 1e-4; gy += tier.gridStepU) {
     yAnchorsBase.add(r3(gy));
   }
 
   const seen = new Set<string>();
   const candidates: FurnitureSpec[] = [];
+  const wallGapTol = req.mustTouchWall ? 0.08 : 0.35;
 
   for (const ori of orientChoices) {
     const xs = new Set<number>();
     const ys = new Set<number>();
     for (const ax of xAnchorsBase) {
-      if (ax + ori.w <= W_u + 1e-4) xs.add(r3(Math.max(0, ax)));
-      if (ax - ori.w >= -1e-4) xs.add(r3(Math.max(0, ax - ori.w)));
+      if (ax >= -1e-4 && ax + ori.w_u <= W_u + 1e-4) xs.add(r3(Math.max(0, ax)));
+      if (ax - ori.w_u >= -1e-4 && ax <= W_u + 1e-4) xs.add(r3(Math.max(0, ax - ori.w_u)));
     }
     for (const ay of yAnchorsBase) {
-      if (ay + ori.h <= L_u + 1e-4) ys.add(r3(Math.max(0, ay)));
-      if (ay - ori.h >= -1e-4) ys.add(r3(Math.max(0, ay - ori.h)));
+      if (ay >= -1e-4 && ay + ori.h_u <= L_u + 1e-4) ys.add(r3(Math.max(0, ay)));
+      if (ay - ori.h_u >= -1e-4 && ay <= L_u + 1e-4) ys.add(r3(Math.max(0, ay - ori.h_u)));
     }
-    // Fan center alignments
     for (const f of fans) {
-      const fx = r3(f.x_u - ori.w / 2);
-      const fy = r3(f.y_u - ori.h / 2);
-      if (fx >= 0 && fx + ori.w <= W_u + 1e-4) xs.add(fx);
-      if (fy >= 0 && fy + ori.h <= L_u + 1e-4) ys.add(fy);
+      const fx = r3(f.x_u - ori.w_u / 2);
+      const fy = r3(f.y_u - ori.h_u / 2);
+      if (fx >= 0 && fx + ori.w_u <= W_u + 1e-4) xs.add(fx);
+      if (fy >= 0 && fy + ori.h_u <= L_u + 1e-4) ys.add(fy);
     }
 
     for (const x0 of xs) {
       for (const y0 of ys) {
         for (const frontDir of ori.frontDirs) {
-          // Prune clearly wall-hugged fronts that face INTO a wall (zero clearance)
-          if (req.category !== 'sleep') {
-            if (frontDir === 'W' && x0 < req.clearance_cm / tile_cm - 1e-4) continue;
-            if (frontDir === 'E' && x0 + ori.w + req.clearance_cm / tile_cm > W_u + 1e-4) continue;
-            if (frontDir === 'S' && y0 < req.clearance_cm / tile_cm - 1e-4) continue;
-            if (frontDir === 'N' && y0 + ori.h + req.clearance_cm / tile_cm > L_u + 1e-4) continue;
-          } else {
-            // Bed headboard prefers touching a wall if mustTouchWall
-            if (req.mustTouchWall) {
-              const touchesWall =
-                (frontDir === 'W' && Math.abs(x0 + ori.w - W_u) < 0.05) ||
-                (frontDir === 'E' && x0 < 0.05) ||
-                (frontDir === 'S' && Math.abs(y0 + ori.h - L_u) < 0.05) ||
-                (frontDir === 'N' && y0 < 0.05);
-              if (!touchesWall) continue;
+          // Prune items facing directly into a wall with insufficient front clearance
+          if (req.category !== 'sleep' && req.clearance_cm > 0) {
+            const clrU = req.clearance_cm / tile_cm;
+            if (frontDir === 'W' && x0 < clrU - 1e-4) continue;
+            if (frontDir === 'E' && x0 + ori.w_u + clrU > W_u + 1e-4) continue;
+            if (frontDir === 'S' && y0 < clrU - 1e-4) continue;
+            if (frontDir === 'N' && y0 + ori.h_u + clrU > L_u + 1e-4) continue;
+          }
+
+          const spec = makeFurnitureSpecFromRequest(req, x0, y0, ori.w_u, ori.h_u, frontDir, tile_cm);
+
+          // Strict Human Civilization Check:
+          // If piece touches or hugs a wall, its BACK (opposite front_dir) sits against the wall
+          // (never sideways perpendicular or face-to-wall!).
+          if (!isHumanWallBackedPose(spec, req, W_u, L_u, wallGapTol)) {
+            continue;
+          }
+
+          // Even when relaxed (e.g., prayer mat or floating desk), avoid putting a wall-cabinet sideways flush against a wall
+          if (
+            !req.mustTouchWall &&
+            (req.category === 'wardrobe_books' ||
+              req.category === 'wardrobe_clothing' ||
+              req.category === 'bookshelf' ||
+              req.category === 'dresser' ||
+              req.category === 'tv_console')
+          ) {
+            const touchesLeft = x0 <= 0.06;
+            const touchesRight = x0 + ori.w_u >= W_u - 0.06;
+            const touchesBottom = y0 <= 0.06;
+            const touchesTop = y0 + ori.h_u >= L_u - 0.06;
+            if ((touchesLeft || touchesRight || touchesBottom || touchesTop) && !isHumanWallBackedPose(spec, { ...req, mustTouchWall: true }, W_u, L_u, 0.08)) {
+              continue;
             }
           }
 
-          // For non-sleep wall items that mustTouchWall, enforce perimeter or corner snap
-          if (req.category !== 'sleep' && req.mustTouchWall) {
-            const onWall =
-              x0 < 0.35 ||
-              y0 < 0.35 ||
-              x0 + ori.w > W_u - 0.35 ||
-              y0 + ori.h > L_u - 0.35;
-            if (!onWall) continue;
-          }
-
-          const spec = makeFurnitureSpecFromRequest(req, x0, y0, ori.w, ori.h, frontDir, tile_cm);
           if (!respectsPreferredWall(spec, req, W_u, L_u)) continue;
           if (
             !isPlacementRigidValid(
@@ -334,13 +399,13 @@ function generateCandidateSlotsForItem(
               doors,
               pillars,
               requiredBedSides(config),
-              bedSideClearanceCm(config)
+              tier.bedSideClearanceCm
             )
           ) {
             continue;
           }
 
-          const key = `${spec.x0_u.toFixed(2)}_${spec.y0_u.toFixed(2)}_${spec.w_u.toFixed(2)}_${spec.front_dir}`;
+          const key = `${spec.x0_u.toFixed(3)}_${spec.y0_u.toFixed(3)}_${spec.w_u.toFixed(3)}_${spec.front_dir}`;
           if (!seen.has(key)) {
             seen.add(key);
             candidates.push(spec);
@@ -355,13 +420,18 @@ function generateCandidateSlotsForItem(
 
 function scorePartialPlacement(
   cand: FurnitureSpec,
+  req: FurnitureRequestItem,
   placed: FurnitureSpec[],
+  remainingCount: number,
   config: CustomRoomProjectConfig,
   windows: UniversalWallWindow[],
   doors: UniversalWallDoor[],
   sockets: UniversalWallSocket[],
   fans: { x_cm: number; y_cm: number; blade_diameter_cm: number }[],
-  profile: ScoreProfile
+  acUnits: { id: string; label: string; wall: 'top' | 'bottom' | 'left' | 'right'; x0_u: number; y0_u: number; x1_u: number; y1_u: number; throw_cm: number }[],
+  profile: ScoreProfile,
+  bedClrCm: number,
+  useAi = true
 ): number {
   const { width_cm, length_cm, tile_cm } = config.room;
   const cxCm = ((cand.x0_u + cand.x1_u) / 2) * tile_cm;
@@ -370,13 +440,35 @@ function scorePartialPlacement(
 
   let s = 0;
 
-  // Wall alignment tidiness bonus (prevents random floating pieces in mid-room unless prayer mat / bed under fan)
-  const touchesAnyWall =
-    cand.x0_u < 0.05 ||
-    cand.y0_u < 0.05 ||
-    Math.abs(cand.x1_u * tile_cm - width_cm) < 2 ||
-    Math.abs(cand.y1_u * tile_cm - length_cm) < 2;
-  if (touchesAnyWall && cand.category !== 'prayer_mat') s += 10;
+  // For optimal human+scientific placement, fuse CivilNet-Spatial AI prediction with exact physics
+  if (useAi && profile === 'optimal') {
+    const aiPred = scoreCandidateWithCivilNet({
+      config,
+      req,
+      cand,
+      placed,
+      remainingCount,
+      localRh,
+      windows,
+      doors,
+      sockets,
+      fans: fans.map((f, idx) => ({
+        id: `f-${idx}`,
+        label: 'Fan',
+        x_u: f.x_cm / tile_cm,
+        y_u: f.y_cm / tile_cm,
+        x_cm: f.x_cm,
+        y_cm: f.y_cm,
+        blade_diameter_cm: f.blade_diameter_cm,
+      })),
+      acUnits,
+    });
+    s += aiPred.compositeScore * 0.85;
+  }
+
+  // Wall alignment & corner packing tidiness bonus
+  const touchesBackWall = isHumanWallBackedPose(cand, { ...req, mustTouchWall: true }, width_cm / tile_cm, length_cm / tile_cm, 0.08);
+  if (touchesBackWall && cand.category !== 'prayer_mat') s += 14;
 
   // Window blocking check
   const blocksWindow = windows.some((w) => {
@@ -391,17 +483,16 @@ function scorePartialPlacement(
   if (profile === 'sabotage_window') {
     if (cand.z_cm > 95 && blocksWindow) s += 320;
     else if (blocksWindow) s += 60;
-    // Also discourage low items from hogging window wall in sabotage_window
     if (cand.z_cm <= 80 && blocksWindow) s -= 180;
   } else {
-    if (blocksWindow) s -= 150;
+    if (blocksWindow) s -= 155;
   }
 
   // Book / hygroscopic paper humidity scoring
   const isBooks = cand.moistureSensitivity === 'paper_books' || cand.category === 'wardrobe_books' || cand.category === 'bookshelf';
   if (isBooks) {
     if (profile === 'sabotage_mold') {
-      s += (localRh - 50) * 6.5; // strongly pull books toward highest humidity!
+      s += (localRh - 50) * 6.5;
     } else {
       if (localRh > config.standards.paperMoldMaxRh_pct) s -= (localRh - config.standards.paperMoldMaxRh_pct) * 12 + 80;
       else s += (70 - localRh) * 2.2;
@@ -420,13 +511,12 @@ function scorePartialPlacement(
     if (fans.length > 0) {
       const fanDist = Math.min(...fans.map((f) => Math.hypot(cxCm - f.x_cm, cyCm - f.y_cm)));
       if (profile === 'sabotage_thermal') {
-        s += fanDist * 0.65; // push bed into stagnant corner far off fan
+        s += fanDist * 0.65;
       } else {
-        s -= fanDist * 0.45; // pull bed under ceiling fan cone
+        s -= fanDist * 0.45;
       }
     }
 
-    // Check dual-side access if 2 occupants requested
     if (config.standards.requireDualBedSideAccess) {
       const sideGap =
         cand.front_dir === 'W' || cand.front_dir === 'E'
@@ -442,7 +532,6 @@ function scorePartialPlacement(
       if (isWallFootBlockedByWardrobe(cand, placed)) s -= 90;
     }
   } else {
-    // Tall wardrobes placed opposite bed feet check
     const bed = placed.find((p) => p.category === 'sleep');
     if (bed && (cand.category.includes('wardrobe') || cand.category === 'bookshelf' || cand.z_cm >= 140)) {
       const blocked = isWallFootBlockedByWardrobe(bed, [...placed, cand]);
@@ -454,13 +543,9 @@ function scorePartialPlacement(
     }
 
     if (bed) {
-      const zones = getBedSideAccessZones(
-        bed,
-        bedSideClearanceCm(config),
-        tile_cm
-      );
+      const zones = getBedSideAccessZones(bed, bedClrCm, tile_cm);
       if (zones.some(({ rect }) => rectsOverlap(cand, rect))) {
-        s -= 70;
+        s -= 75;
       }
     }
   }
@@ -476,7 +561,7 @@ function scorePartialPlacement(
         })
       );
       if (profile === 'sabotage_glare_cord') {
-        s += sockDist * 0.7; // push desk far from socket!
+        s += sockDist * 0.7;
       } else {
         s -= sockDist * 0.55;
         if (sockDist <= 30) s += 25;
@@ -492,10 +577,10 @@ function scorePartialPlacement(
         })
       );
       if (profile === 'sabotage_glare_cord') {
-        if (winDist < 95) s += 85; // force severe direct glare
+        if (winDist < 95) s += 85;
       } else {
-        if (winDist < 65) s -= 45; // avoid direct window glare
-        else if (winDist <= 280) s += 18; // pleasant oblique daylight
+        if (winDist < 65) s -= 45;
+        else if (winDist <= 280) s += 18;
       }
     }
   }
@@ -511,7 +596,7 @@ function scorePartialPlacement(
     if (nearLowWin && profile !== 'sabotage_window') s += 28;
   }
 
-  // Nightstand adjacency bonus next to bed headboard
+  // Nightstand adjacency next to bed headboard
   if (cand.category === 'nightstand') {
     const bed = placed.find((p) => p.category === 'sleep');
     if (bed) {
@@ -525,21 +610,44 @@ function scorePartialPlacement(
   return s;
 }
 
-function runBeamSearch(
-  config: CustomRoomProjectConfig,
+/**
+ * Diversified top-K pruning across (front_dir) groups so left/right/top/bottom walls
+ * always keep candidates alive instead of letting one wall crowd out all other walls.
+ */
+function selectDiversifiedSlots(slots: FurnitureSpec[], totalCap: number): FurnitureSpec[] {
+  if (slots.length <= totalCap) return slots;
+  const byDir = new Map<string, FurnitureSpec[]>();
+  for (const s of slots) {
+    const list = byDir.get(s.front_dir) ?? [];
+    list.push(s);
+    byDir.set(s.front_dir, list);
+  }
+  const perDirCap = Math.max(8, Math.floor(totalCap / Math.max(1, byDir.size)));
+  const picked: FurnitureSpec[] = [];
+  const usedKeys = new Set<FurnitureSpec>();
+
+  for (const list of byDir.values()) {
+    for (const item of list.slice(0, perDirCap)) {
+      picked.push(item);
+      usedKeys.add(item);
+    }
+  }
+  for (const item of slots) {
+    if (picked.length >= totalCap) break;
+    if (!usedKeys.has(item)) {
+      picked.push(item);
+      usedKeys.add(item);
+    }
+  }
+  return picked;
+}
+
+function orderFurnitureRequests(
+  items: FurnitureRequestItem[],
   profile: ScoreProfile,
-  seedBias = 0,
-  beamWidth = 36
-): FurnitureSpec[][] {
-  const { width_cm, length_cm, tile_cm } = config.room;
-  const W_u = r3(width_cm / tile_cm);
-  const L_u = r3(length_cm / tile_cm);
-  const { windows, doors, sockets, fans, pillars } = convertConfigToUniversalFeatures(config);
-
-  if (config.furniture.length === 0) return [[]];
-
-  // Prioritize placing profile-critical pieces first so sabotage profiles aren't preempted by low beds
-  const orderedReqs = [...config.furniture].sort((a, b) => {
+  strategy: OrderingStrategy
+): FurnitureRequestItem[] {
+  return [...items].sort((a, b) => {
     const prio = (f: FurnitureRequestItem) => {
       if (profile === 'sabotage_window') {
         if (f.height_cm >= 100) return 1200;
@@ -550,6 +658,16 @@ function runBeamSearch(
       } else if (profile === 'sabotage_glare_cord') {
         if (f.needsPower || f.category === 'study') return 1200;
         if (f.category === 'sleep') return 800;
+      } else if (strategy === 'largest_first') {
+        return f.width_cm * f.length_cm + (f.mustTouchWall ? 5000 : 0);
+      } else if (strategy === 'tall_storage_first') {
+        if (f.category.includes('wardrobe') || f.category === 'bookshelf') return 1200;
+        if (f.category === 'sleep') return 950;
+        if (f.needsPower) return 700;
+      } else if (strategy === 'window_power_first') {
+        if (f.needsPower || f.needsDaylight) return 1100;
+        if (f.category === 'sleep') return 900;
+        if (f.moistureSensitivity === 'paper_books') return 750;
       } else {
         if (f.category === 'sleep') return 1000;
         if (f.moistureSensitivity === 'paper_books') return 800;
@@ -559,28 +677,39 @@ function runBeamSearch(
     };
     return prio(b) - prio(a);
   });
+}
 
-  // Adaptive grid step so search stays sub-200ms even for huge rooms or many items
-  const stepU = config.furniture.length > 8 ? 1.0 : 0.5;
-  const candMap = new Map<string, FurnitureSpec[]>();
-  for (const req of orderedReqs) {
-    let slots = generateCandidateSlotsForItem(req, config, windows, doors, sockets, fans, pillars, stepU);
-    // Fallback finer grid if zero slots found on wall-only constraints
-    if (slots.length === 0) {
-      const relaxed = { ...req, mustTouchWall: false, preferredWall: undefined };
-      slots = generateCandidateSlotsForItem(relaxed, config, windows, doors, sockets, fans, pillars, 0.25);
-    }
-    // Pre-sort slots by heuristic score (+ small deterministic diversity perturbation for #2-#5)
-    slots.sort((a, b) => {
+function runBeamSearch(
+  config: CustomRoomProjectConfig,
+  profile: ScoreProfile,
+  strategy: OrderingStrategy,
+  tier: SolverConstraintProfile,
+  seedBias = 0,
+  beamWidth = 36
+): FurnitureSpec[][] {
+  const { width_cm, length_cm, tile_cm } = config.room;
+  const W_u = r3(width_cm / tile_cm);
+  const L_u = r3(length_cm / tile_cm);
+  const { windows, doors, sockets, fans, acUnits, pillars } = convertConfigToUniversalFeatures(config);
+
+  if (config.furniture.length === 0) return [[]];
+
+  const orderedReqs = orderFurnitureRequests(config.furniture, profile, strategy);
+
+  const staticCandMap = new Map<string, FurnitureSpec[]>();
+  for (let i = 0; i < orderedReqs.length; i++) {
+    const req = orderedReqs[i];
+    const rawSlots = generateCandidateSlotsForItem(req, config, windows, doors, sockets, fans, pillars, tier);
+    rawSlots.sort((a, b) => {
       const sa =
-        scorePartialPlacement(a, [], config, windows, doors, sockets, fans, profile) +
+        scorePartialPlacement(a, req, [], orderedReqs.length - 1 - i, config, windows, doors, sockets, fans, acUnits, profile, tier.bedSideClearanceCm, false) +
         (seedBias > 0 ? Math.sin((a.x0_u * 3.1 + a.y0_u * 5.7 + seedBias) * 2.1) * 18 : 0);
       const sb =
-        scorePartialPlacement(b, [], config, windows, doors, sockets, fans, profile) +
+        scorePartialPlacement(b, req, [], orderedReqs.length - 1 - i, config, windows, doors, sockets, fans, acUnits, profile, tier.bedSideClearanceCm, false) +
         (seedBias > 0 ? Math.sin((b.x0_u * 3.1 + b.y0_u * 5.7 + seedBias) * 2.1) * 18 : 0);
       return sb - sa;
     });
-    candMap.set(req.id, slots.slice(0, 75));
+    staticCandMap.set(req.id, selectDiversifiedSlots(rawSlots, 84));
   }
 
   interface BeamNode {
@@ -590,13 +719,15 @@ function runBeamSearch(
 
   let beam: BeamNode[] = [{ placed: [], score: 0 }];
 
-  for (const req of orderedReqs) {
-    const cands = candMap.get(req.id) ?? [];
+  for (let idx = 0; idx < orderedReqs.length; idx++) {
+    const req = orderedReqs[idx];
+    const remainingCount = orderedReqs.length - 1 - idx;
+    const baseSlots = staticCandMap.get(req.id) ?? [];
     const nextBeam: BeamNode[] = [];
 
     for (const node of beam) {
-      let expanded = 0;
-      for (const cand of cands) {
+      let scoredFast: { cand: FurnitureSpec; fastDelta: number }[] = [];
+      for (const cand of baseSlots) {
         if (
           !isPlacementRigidValid(
             cand,
@@ -607,40 +738,46 @@ function runBeamSearch(
             doors,
             pillars,
             requiredBedSides(config),
-            bedSideClearanceCm(config)
+            tier.bedSideClearanceCm
           )
         ) {
           continue;
         }
-        const delta =
-          scorePartialPlacement(cand, node.placed, config, windows, doors, sockets, fans, profile) +
-          (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 14 : 0);
-        nextBeam.push({
-          placed: [...node.placed, cand],
-          score: node.score + delta,
-        });
-        expanded++;
-        if (expanded >= 12) break;
+        const fastDelta =
+          scorePartialPlacement(
+            cand,
+            req,
+            node.placed,
+            remainingCount,
+            config,
+            windows,
+            doors,
+            sockets,
+            fans,
+            acUnits,
+            profile,
+            tier.bedSideClearanceCm,
+            false
+          ) + (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 16 : 0);
+        scoredFast.push({ cand, fastDelta });
       }
-    }
 
-    if (nextBeam.length === 0) {
-      // Rescue pass with relaxed wall preference if beam died due to tight packing
-      for (const node of beam) {
-        const relaxedReq = { ...req, mustTouchWall: false, preferredWall: undefined, clearance_cm: Math.max(30, req.clearance_cm - 15) };
-        const rescueSlots = generateCandidateSlotsForItem(
-          relaxedReq,
+      // Dynamic neighbor-flush fallback ONLY if static slots had <2 rigid-valid options
+      if (scoredFast.length < 2 && node.placed.length > 0) {
+        const dyn = generateCandidateSlotsForItem(
+          req,
           config,
           windows,
           doors,
           sockets,
           fans,
           pillars,
-          0.25
+          { ...tier, gridStepU: Math.min(tier.gridStepU, 0.25) },
+          node.placed
         );
-        for (const cand of rescueSlots) {
+        for (const cand of dyn) {
           if (
-            isPlacementRigidValid(
+            !isPlacementRigidValid(
               cand,
               node.placed,
               W_u,
@@ -649,14 +786,61 @@ function runBeamSearch(
               doors,
               pillars,
               requiredBedSides(config),
-              bedSideClearanceCm(config)
+              tier.bedSideClearanceCm
             )
           ) {
-            nextBeam.push({ placed: [...node.placed, cand], score: node.score - 25 });
-            if (nextBeam.length >= 16) break;
+            continue;
           }
+          const fastDelta = scorePartialPlacement(
+            cand,
+            req,
+            node.placed,
+            remainingCount,
+            config,
+            windows,
+            doors,
+            sockets,
+            fans,
+            acUnits,
+            profile,
+            tier.bedSideClearanceCm,
+            false
+          );
+          scoredFast.push({ cand, fastDelta });
+          if (scoredFast.length >= 24) break;
         }
-        if (nextBeam.length >= 16) break;
+      }
+
+      scoredFast.sort((a, b) => b.fastDelta - a.fastDelta);
+      const shortlist = selectDiversifiedSlots(
+        scoredFast.map((s) => s.cand),
+        8
+      );
+
+      for (let sIdx = 0; sIdx < shortlist.length; sIdx++) {
+        const cand = shortlist[sIdx];
+        const useAiForCand = profile === 'optimal' && sIdx < 6;
+        const fullDelta =
+          scorePartialPlacement(
+            cand,
+            req,
+            node.placed,
+            remainingCount,
+            config,
+            windows,
+            doors,
+            sockets,
+            fans,
+            acUnits,
+            profile,
+            tier.bedSideClearanceCm,
+            useAiForCand
+          ) + (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 14 : 0);
+
+        nextBeam.push({
+          placed: [...node.placed, cand],
+          score: node.score + fullDelta,
+        });
       }
     }
 
@@ -666,7 +850,217 @@ function runBeamSearch(
     beam = nextBeam.slice(0, beamWidth);
   }
 
-  return beam.map((n) => n.placed);
+  // Filter final beam leaves for true human walkability (fast 10cm grid), keeping fallbacks if needed for slide rescue
+  const walkable: FurnitureSpec[][] = [];
+  for (let i = 0; i < beam.length; i++) {
+    const walk = analyzeHumanWalkability(beam[i].placed, config, doors, pillars, {
+      minHumanWidthCm: tier.minHumanWidthCm,
+      bedSideClearanceCm: tier.bedSideClearanceCm,
+      stepCm: 10,
+    });
+    if (walk.allReachable) {
+      walkable.push(beam[i].placed);
+    }
+  }
+  return walkable.length > 0 ? walkable : beam.slice(0, 4).map((n) => n.placed);
+}
+
+/**
+ * Local Slide Rescue + Coordinate Nudger:
+ * Shifts blocking items by 5..15cm steps when an otherwise good room arrangement
+ * needs a tiny corridor adjustment to achieve 100% continuous human walkability.
+ */
+function trySlideRescueLayout(
+  placed: FurnitureSpec[],
+  config: CustomRoomProjectConfig,
+  tier: SolverConstraintProfile
+): FurnitureSpec[] | null {
+  const { width_cm, length_cm, tile_cm } = config.room;
+  const W_u = r3(width_cm / tile_cm);
+  const L_u = r3(length_cm / tile_cm);
+  const { doors, pillars } = convertConfigToUniversalFeatures(config);
+  const stepU = r3(Math.max(0.1, 6 / tile_cm));
+  const nudges = [-3 * stepU, -2 * stepU, -stepU, stepU, 2 * stepU, 3 * stepU];
+
+  let current = [...placed];
+  for (let pass = 0; pass < 2; pass++) {
+    const walk = analyzeHumanWalkability(current, config, doors, pillars, {
+      minHumanWidthCm: tier.minHumanWidthCm,
+      bedSideClearanceCm: tier.bedSideClearanceCm,
+    });
+    if (walk.allReachable) return current;
+
+    let improved = false;
+    for (let i = 0; i < current.length; i++) {
+      const orig = current[i];
+      const others = current.filter((_, idx) => idx !== i);
+      const req = config.furniture.find((f) => f.id === orig.id);
+      if (!req) continue;
+
+      for (const dx of [0, ...nudges]) {
+        for (const dy of [0, ...nudges]) {
+          if (dx === 0 && dy === 0) continue;
+          const nx0 = r3(orig.x0_u + dx);
+          const ny0 = r3(orig.y0_u + dy);
+          const shifted = makeFurnitureSpecFromRequest(
+            adaptRequestForTier(req, tier),
+            nx0,
+            ny0,
+            orig.w_u,
+            orig.h_u,
+            orig.front_dir,
+            tile_cm
+          );
+          if (
+            !isPlacementRigidValid(
+              shifted,
+              others,
+              W_u,
+              L_u,
+              tile_cm,
+              doors,
+              pillars,
+              requiredBedSides(config),
+              tier.bedSideClearanceCm
+            )
+          ) {
+            continue;
+          }
+          const testSet = [...others.slice(0, i), shifted, ...others.slice(i)];
+          const testWalk = analyzeHumanWalkability(testSet, config, doors, pillars, {
+            minHumanWidthCm: tier.minHumanWidthCm,
+            bedSideClearanceCm: tier.bedSideClearanceCm,
+          });
+          if (
+            testWalk.allReachable ||
+            (testWalk.doorsConnected &&
+              testWalk.unreachableItemIds.length < walk.unreachableItemIds.length)
+          ) {
+            current = testSet;
+            improved = true;
+            break;
+          }
+        }
+        if (improved) break;
+      }
+    }
+    if (!improved) break;
+  }
+
+  const finalWalk = analyzeHumanWalkability(current, config, doors, pillars, {
+    minHumanWidthCm: tier.minHumanWidthCm,
+    bedSideClearanceCm: tier.bedSideClearanceCm,
+  });
+  return finalWalk.allReachable ? current : null;
+}
+
+/**
+ * Tier 2/3 Backtracking DFS Rescue Solver:
+ * Exhaustive time-bounded search with dynamic neighbor-snapping for dense/tight rooms
+ * where single-pass greedy beam nodes hit dead ends.
+ */
+function runBacktrackingRescue(
+  config: CustomRoomProjectConfig,
+  tier: SolverConstraintProfile,
+  timeBudgetMs = 260
+): FurnitureSpec[][] {
+  const start = performance.now();
+  const { width_cm, length_cm, tile_cm } = config.room;
+  const W_u = r3(width_cm / tile_cm);
+  const L_u = r3(length_cm / tile_cm);
+  const { windows, doors, sockets, fans, acUnits, pillars } = convertConfigToUniversalFeatures(config);
+  const ordered = orderFurnitureRequests(config.furniture, 'optimal', 'largest_first');
+  const results: FurnitureSpec[][] = [];
+  let statesVisited = 0;
+
+  const dfs = (depth: number, placed: FurnitureSpec[]) => {
+    if (results.length >= 4) return;
+    if (statesVisited > 1400 || performance.now() - start > timeBudgetMs) return;
+    statesVisited++;
+
+    if (depth === ordered.length) {
+      const walk = analyzeHumanWalkability(placed, config, doors, pillars, {
+        minHumanWidthCm: tier.minHumanWidthCm,
+        bedSideClearanceCm: tier.bedSideClearanceCm,
+      });
+      if (walk.allReachable) {
+        results.push(placed);
+      } else {
+        const nudged = trySlideRescueLayout(placed, config, tier);
+        if (nudged) results.push(nudged);
+      }
+      return;
+    }
+
+    const req = ordered[depth];
+    const slots = generateCandidateSlotsForItem(
+      req,
+      config,
+      windows,
+      doors,
+      sockets,
+      fans,
+      pillars,
+      tier,
+      placed
+    );
+
+    const valid = slots.filter((cand) =>
+      isPlacementRigidValid(
+        cand,
+        placed,
+        W_u,
+        L_u,
+        tile_cm,
+        doors,
+        pillars,
+        requiredBedSides(config),
+        tier.bedSideClearanceCm
+      )
+    );
+
+    valid.sort(
+      (a, b) =>
+        scorePartialPlacement(
+          b,
+          req,
+          placed,
+          ordered.length - 1 - depth,
+          config,
+          windows,
+          doors,
+          sockets,
+          fans,
+          acUnits,
+          'optimal',
+          tier.bedSideClearanceCm
+        ) -
+        scorePartialPlacement(
+          a,
+          req,
+          placed,
+          ordered.length - 1 - depth,
+          config,
+          windows,
+          doors,
+          sockets,
+          fans,
+          acUnits,
+          'optimal',
+          tier.bedSideClearanceCm
+        )
+    );
+
+    const branchLimit = depth === 0 ? 18 : depth <= 2 ? 12 : 8;
+    const pruned = selectDiversifiedSlots(valid, branchLimit);
+    for (const cand of pruned) {
+      dfs(depth + 1, [...placed, cand]);
+      if (results.length >= 4 || performance.now() - start > timeBudgetMs) break;
+    }
+  };
+
+  dfs(0, []);
+  return results;
 }
 
 function layoutCentroidSignature(items: FurnitureSpec[]): number[] {
@@ -745,7 +1139,7 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
 
   // 2. Custom / User-Configured Room: Pre-Flight Audit
   const audit = auditRoomFeasibility(config);
-  if (!audit.canSolve) {
+  if (!hasUsableRoomGeometry(config) || !audit.canSolve) {
     return {
       config,
       audit,
@@ -759,39 +1153,171 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     };
   }
 
-  // 3. Multi-Start Beam Search for Top 5 Approved Blueprints (#1..#5)
-  const rawApprovedPool: { placement: FurnitureSpec[]; evalResult: ReturnType<typeof evaluateUniversalLayout> }[] = [];
-  for (let bias = 0; bias <= 5; bias++) {
-    const sols = runBeamSearch(config, 'optimal', bias, 28);
-    for (const pl of sols.slice(0, 8)) {
-      const res = evaluateUniversalLayout(config, pl, 1, 'approved', 'Candidate', '');
-      const hasPhysicalFault = res.evaluated.violations.some(
-        (v) => v.discipline === 'Physical Geometry'
-      );
-      if (
-        res.evaluated.overlaps.length === 0 &&
-        !hasPhysicalFault &&
-        res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
-      ) {
-        rawApprovedPool.push({ placement: pl, evalResult: res });
+  const baseStepU = config.furniture.length > 7 ? 0.6 : 0.5;
+  const baseBedClr = defaultBedSideClearanceCm(config);
+  const baseHumanWidth = config.standards.accessibilityMode === 'wheelchair_accessible' ? 72 : 40;
+
+  const tiers: SolverConstraintProfile[] = [
+    {
+      label: 'Strict architectural & human circulation',
+      relaxPreferredWall: false,
+      relaxMustTouchWallNonTall: false,
+      relaxMustTouchWallAll: false,
+      clearanceScale: 1.0,
+      minClearanceCapCm: 999,
+      bedSideClearanceCm: baseBedClr,
+      minHumanWidthCm: baseHumanWidth,
+      gridStepU: baseStepU,
+    },
+    {
+      label: 'Fine-grid & multi-order spatial search',
+      relaxPreferredWall: false,
+      relaxMustTouchWallNonTall: true,
+      relaxMustTouchWallAll: false,
+      clearanceScale: 0.92,
+      minClearanceCapCm: 50,
+      bedSideClearanceCm: Math.max(42, baseBedClr - 3),
+      minHumanWidthCm: Math.min(baseHumanWidth, 38),
+      gridStepU: 0.35,
+    },
+    {
+      label: 'Tight-room flexible clearance mode',
+      relaxPreferredWall: true,
+      relaxMustTouchWallNonTall: true,
+      relaxMustTouchWallAll: true,
+      clearanceScale: 0.75,
+      minClearanceCapCm: 36,
+      bedSideClearanceCm: 38,
+      minHumanWidthCm: 36,
+      gridStepU: 0.25,
+    },
+  ];
+
+  const rawApprovedPool: {
+    placement: FurnitureSpec[];
+    evalResult: ReturnType<typeof evaluateUniversalLayout>;
+    tierIdx: number;
+  }[] = [];
+
+  const strategies: OrderingStrategy[] = [
+    'sleep_first',
+    'largest_first',
+    'tall_storage_first',
+    'window_power_first',
+  ];
+
+  let activeTier = tiers[0];
+
+  const distinctPrimaryU = Math.min(0.45, Math.max(0.18, 18 / Math.max(10, config.room.tile_cm)));
+  const countDistinctInPool = () => {
+    const distinct: FurnitureSpec[][] = [];
+    for (const item of rawApprovedPool) {
+      if (distinct.length === 0 || isDistinctLayout(item.placement, distinct, distinctPrimaryU)) {
+        distinct.push(item.placement);
+        if (distinct.length >= 5) return 5;
       }
+    }
+    return distinct.length;
+  };
+
+  for (let tierIdx = 0; tierIdx < tiers.length; tierIdx++) {
+    const tier = tiers[tierIdx];
+    const screenOpts = {
+      minHumanWidthCm: tier.minHumanWidthCm,
+      bedSideClearanceCm: tier.bedSideClearanceCm,
+      walkabilityStepCm: 10,
+    };
+
+    const tierCands: FurnitureSpec[][] = [];
+    for (let sIdx = 0; sIdx < strategies.length; sIdx++) {
+      if (tierIdx === 0 && sIdx >= 2 && countDistinctInPool() >= 5) break;
+      const biasEnd = tierIdx === 0 && sIdx === 0 ? 4 : 1;
+      for (let bias = 0; bias <= biasEnd; bias++) {
+        if (tierIdx === 0 && sIdx === 0 && bias >= 3 && countDistinctInPool() >= 5) break;
+        const sols = runBeamSearch(config, 'optimal', strategies[sIdx], tier, bias, 12);
+        for (const sol of sols.slice(0, 6)) {
+          if (isDistinctLayout(sol, tierCands, 0.08)) {
+            tierCands.push(sol);
+          }
+        }
+      }
+
+      for (const pl of tierCands.splice(0, tierCands.length)) {
+        const res = evaluateUniversalLayout(config, pl, 1, 'approved', 'Candidate', '', screenOpts);
+        const hasPhysicalFault = res.evaluated.violations.some(
+          (v) => v.discipline === 'Physical Geometry'
+        );
+        if (
+          res.evaluated.overlaps.length === 0 &&
+          !hasPhysicalFault &&
+          res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
+        ) {
+          rawApprovedPool.push({ placement: pl, evalResult: res, tierIdx });
+        } else if (res.evaluated.overlaps.length === 0 && rawApprovedPool.length === 0) {
+          const nudged = trySlideRescueLayout(pl, config, tier);
+          if (nudged) {
+            const nRes = evaluateUniversalLayout(config, nudged, 1, 'approved', 'Candidate', '', screenOpts);
+            const nFault = nRes.evaluated.violations.some((v) => v.discipline === 'Physical Geometry');
+            if (nRes.evaluated.overlaps.length === 0 && !nFault) {
+              rawApprovedPool.push({ placement: nudged, evalResult: nRes, tierIdx });
+            }
+          }
+        }
+      }
+    }
+
+    // If beam yields 0 valid walkable candidates in this tier, run backtracking DFS + slide rescue
+    if (rawApprovedPool.length === 0) {
+      const rescued = runBacktrackingRescue(config, tier, 220);
+      for (const pl of rescued) {
+        const res = evaluateUniversalLayout(config, pl, 1, 'approved', 'Candidate', '', screenOpts);
+        const hasPhysicalFault = res.evaluated.violations.some(
+          (v) => v.discipline === 'Physical Geometry'
+        );
+        if (
+          res.evaluated.overlaps.length === 0 &&
+          !hasPhysicalFault &&
+          res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
+        ) {
+          rawApprovedPool.push({ placement: pl, evalResult: res, tierIdx });
+        }
+      }
+    }
+
+    if (rawApprovedPool.length > 0) {
+      activeTier = tier;
+      break;
     }
   }
 
-  rawApprovedPool.sort((a, b) => b.evalResult.evaluated.metrics.scienceScore - a.evalResult.evaluated.metrics.scienceScore);
+  rawApprovedPool.sort(
+    (a, b) => b.evalResult.evaluated.metrics.scienceScore - a.evalResult.evaluated.metrics.scienceScore
+  );
 
   const selectedApproved: typeof rawApprovedPool = [];
   for (const item of rawApprovedPool) {
-    if (selectedApproved.length === 0 || isDistinctLayout(item.placement, selectedApproved.map((s) => s.placement), 0.5)) {
+    if (
+      selectedApproved.length === 0 ||
+      isDistinctLayout(
+        item.placement,
+        selectedApproved.map((s) => s.placement),
+        distinctPrimaryU
+      )
+    ) {
       selectedApproved.push(item);
       if (selectedApproved.length >= 5) break;
     }
   }
-  // If room is small and yielded <5 wide-distinct variants, relax distinctness threshold to 0.2u
   if (selectedApproved.length < 5) {
     for (const item of rawApprovedPool) {
       if (selectedApproved.length >= 5) break;
-      if (isDistinctLayout(item.placement, selectedApproved.map((s) => s.placement), 0.15)) {
+      if (
+        isDistinctLayout(
+          item.placement,
+          selectedApproved.map((s) => s.placement),
+          0.08
+        )
+      ) {
         selectedApproved.push(item);
       }
     }
@@ -806,18 +1332,25 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
       badScienceSets: [],
       solveElapsedMs: Math.round(performance.now() - t0),
       failureReason:
-        'All candidate furniture pieces fit individually, but together with door swing arcs and front clearances they cannot fit inside the floor shell without colliding. Try removing 1 item or reducing clearances.',
+        'Even after flexible tight-space search, the combined furniture footprints, door swing arcs, and human walking paths exceed the available floor shell. Removing 1 secondary item or shrinking bed width will immediately unlock solutions.',
     };
   }
 
+  const evalOpts = {
+    minHumanWidthCm: activeTier.minHumanWidthCm,
+    bedSideClearanceCm: activeTier.bedSideClearanceCm,
+  };
   const best = selectedApproved[0];
+  const relaxedNote =
+    best.tierIdx > 0 ? ` (${activeTier.label.toLowerCase()} applied to fit tightly)` : '';
   const rank1Final = evaluateUniversalLayout(
     config,
     best.placement,
     1,
     'approved',
     'Rank #1: Best Overall Layout (Main Page)',
-    `Best layout (${best.evalResult.evaluated.metrics.scienceScore}/100): zero overlaps, doors open cleanly, strong airflow, dry book protection, and short cord reach.`
+    `Best layout (${best.evalResult.evaluated.metrics.scienceScore}/100)${relaxedNote}: zero overlaps, doors open cleanly, full continuous human walkability from the entrance door, and sensible wall-aligned furniture orientation.`,
+    evalOpts
   );
 
   const approvedAlternates: EvaluatedArrangement[] = selectedApproved.slice(1, 5).map((entry, idx) => {
@@ -828,12 +1361,13 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
       rankNum,
       'approved',
       `Good Layout #${rankNum}: Valid Alternative`,
-      `Valid layout #${rankNum} (0 overlaps, doors clear, ${entry.evalResult.evaluated.metrics.scienceScore}/100 score) with an alternate wall placement.`
+      `Valid layout #${rankNum} (0 overlaps, doors clear, full walking path, ${entry.evalResult.evaluated.metrics.scienceScore}/100 score).`,
+      evalOpts
     );
     return ev.evaluated;
   });
 
-  // 4. Generate 5 Bad ("Never Do") Buildable Layouts
+  // 4. Generate 5 Bad ("Never Do") Buildable Layouts (still human-walkable & non-overlapping!)
   const badProfiles: {
     profile: ScoreProfile;
     title: string;
@@ -871,11 +1405,16 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     },
   ];
 
+  const badScreenOpts = {
+    ...evalOpts,
+    walkabilityStepCm: 10,
+  };
+
   const perProfileCandidates = badProfiles.map((bp, idx) => {
-    const candidates = runBeamSearch(config, bp.profile, idx + 1, 24);
+    const candidates = runBeamSearch(config, bp.profile, 'sleep_first', activeTier, idx + 1, 12);
     const evaluated: { placement: FurnitureSpec[]; ev: ReturnType<typeof evaluateUniversalLayout> }[] = [];
-    for (const pl of candidates.slice(0, 14)) {
-      const ev = evaluateUniversalLayout(config, pl, idx + 1, 'bad_science', bp.title, bp.summary);
+    for (const pl of candidates.slice(0, 5)) {
+      const ev = evaluateUniversalLayout(config, pl, idx + 1, 'bad_science', bp.title, bp.summary, badScreenOpts);
       const hasPhysicalFault = ev.evaluated.violations.some(
         (v) => v.discipline === 'Physical Geometry'
       );
@@ -898,7 +1437,6 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
 
   const chosenBadPlacements: FurnitureSpec[][] = [];
   const badScienceSets: EvaluatedArrangement[] = perProfileCandidates.map(({ bp, idx, evaluated }) => {
-    // Prefer a candidate with genuine violations from this profile; fallback to global bad pool if hazard doesn't exist
     const profileWithViolation = evaluated.find((e) => e.ev.evaluated.violations.length > 0);
     let chosenPlacement: FurnitureSpec[] | null = profileWithViolation?.placement ?? null;
 
@@ -918,7 +1456,8 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
       idx + 1,
       'bad_science',
       bp.title,
-      bp.summary
+      bp.summary,
+      evalOpts
     ).evaluated;
   });
 

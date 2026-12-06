@@ -31,6 +31,7 @@ import {
   segmentIntersectsRect,
   widestClearRunCm,
 } from './roomMath';
+import { analyzeHumanWalkability } from './humanCirculation';
 
 export interface FeasibilityIssue {
   severity: 'error' | 'warning' | 'info';
@@ -733,7 +734,12 @@ export function evaluateUniversalLayout(
   rank: number,
   group: 'approved' | 'bad_science',
   title: string,
-  summary: string
+  summary: string,
+  evalOptions?: {
+    minHumanWidthCm?: number;
+    bedSideClearanceCm?: number;
+    walkabilityStepCm?: number;
+  }
 ): { evaluated: EvaluatedArrangement; narrative: ScientificPillarNarrative } {
   const { width_cm, length_cm, ceiling_cm, tile_cm, floorFinish, wallLabels } = config.room;
   const W_u = r3(width_cm / tile_cm);
@@ -872,6 +878,41 @@ export function evaluateUniversalLayout(
     }
   }
 
+  // 1b. Continuous Human Civilization Walkability & Reachability BFS from Entrance Door
+  const walkability = analyzeHumanWalkability(furniture, config, doors, pillars, {
+    minHumanWidthCm: evalOptions?.minHumanWidthCm,
+    bedSideClearanceCm: evalOptions?.bedSideClearanceCm,
+    stepCm: evalOptions?.walkabilityStepCm,
+  });
+  if (!walkability.doorsConnected) {
+    allDoorsClear = false;
+    violations.push({
+      code: 'DOOR_C_BLOCKED',
+      discipline: 'Physical Geometry',
+      severity: 'critical',
+      title: 'Doorway Path Cut Off From Room',
+      detail: `A person entering through the main door cannot walk to ${walkability.unreachableDoorIds.length} active door(s) without climbing over furniture.`,
+      itemIds: furniture.map((f) => f.id),
+    });
+  }
+  const unreachableNonBed = walkability.unreachableItemIds.filter((id) => {
+    const it = furniture.find((f) => f.id === id);
+    return it && it.category !== 'sleep';
+  });
+  if (unreachableNonBed.length > 0) {
+    const names = unreachableNonBed
+      .map((id) => furniture.find((f) => f.id === id)?.short_label ?? id)
+      .join(', ');
+    violations.push({
+      code: 'CLEARANCE_BLOCKED',
+      discipline: 'Physical Geometry',
+      severity: 'critical',
+      title: 'Unreachable Furniture (Walking Path Blocked)',
+      detail: `No continuous human walking path from the entrance door reaches ${names}.`,
+      itemIds: unreachableNonBed,
+    });
+  }
+
   // 2. Fluid Dynamics & Building Code Daylighting/Ventilation
   const { windowUnobstructedPct, lightPct, ventPct } = computeWindowRayClearance(
     windows,
@@ -958,19 +999,27 @@ export function evaluateUniversalLayout(
     // long side; two sleepers (or an explicit dual-access request) need both.
     const requiredBedSides =
       config.standards.occupantCount >= 2 || config.standards.requireDualBedSideAccess ? 2 : 1;
-    const sideClearanceCm = Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
+    const sideClearanceCm =
+      evalOptions?.bedSideClearanceCm ??
+      Math.max(45, Math.min(60, config.standards.corridorMin_cm || 50));
     const access = bedSideAccessStatus(bed, furniture, W_u, L_u, sideClearanceCm, tile_cm);
     const clearSides = access.sides.filter((s) => s.clear).length;
-    if (clearSides < requiredBedSides) {
+    const reachableBedSides = walkability.reachableBedSides;
+    if (clearSides < requiredBedSides || reachableBedSides < requiredBedSides) {
+      const trappedOnly = clearSides >= requiredBedSides && reachableBedSides < requiredBedSides;
       violations.push({
         code: 'BED_SIDE_ACCESS_BLOCKED',
         discipline: 'Physical Geometry',
         severity: 'critical',
-        title: `Bed Side Access Blocked (${clearSides}/${requiredBedSides} clear)`,
-        detail: `A sleeper needs ${sideClearanceCm} cm beside the mattress. ${access.sides
-          .map((s) => `${s.side === 'minus' ? 'first' : 'second'} long side: ${s.reason}`)
-          .join('; ')}.`,
-        itemIds: [bed.id, ...access.sides.flatMap((s) => (s.clear ? [] : [bed.id]))],
+        title: trappedOnly
+          ? `Bed Side Trapped From Doorway (${reachableBedSides}/${requiredBedSides} reachable)`
+          : `Bed Side Access Blocked (${clearSides}/${requiredBedSides} clear)`,
+        detail: trappedOnly
+          ? `Local space exists beside the mattress, but furniture blocks the human walking path from the entrance door (${reachableBedSides}/${requiredBedSides} reachable).`
+          : `A sleeper needs ${sideClearanceCm} cm beside the mattress. ${access.sides
+              .map((s) => `${s.side === 'minus' ? 'first' : 'second'} long side: ${s.reason}`)
+              .join('; ')}.`,
+        itemIds: [bed.id],
       });
     }
 

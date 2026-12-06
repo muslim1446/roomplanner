@@ -54,6 +54,7 @@ interface RoomIntakeConfiguratorProps {
     elapsedMs?: number;
   };
   onViewPlan?: () => void;
+  onAiWeightsChanged?: () => void;
 }
 
 type SaveStatus = 'idle' | 'saving' | 'saved' | 'unavailable';
@@ -288,6 +289,7 @@ export const RoomIntakeConfigurator: React.FC<RoomIntakeConfiguratorProps> = ({
   hasGeneratedPlan,
   onGenerateProject,
   onViewPlan,
+  onAiWeightsChanged,
 }) => {
   const [boot] = useState<BootState>(() => {
     const snapshot = loadFormSnapshot();
@@ -601,6 +603,8 @@ export const RoomIntakeConfigurator: React.FC<RoomIntakeConfiguratorProps> = ({
           onViewPlan={onViewPlan ? handleViewPlanClick : undefined}
           onStartOver={handleStartOver}
           goToStep={goToStep}
+          onAiWeightsChanged={onAiWeightsChanged}
+          notify={notify}
         />
       );
   }

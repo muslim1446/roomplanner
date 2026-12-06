@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowUpRight,
@@ -29,6 +29,10 @@ import {
   saveLastScreen,
   saveProject,
 } from './utils/projectPersistence';
+import {
+  initWebGPUAccelerator,
+  tryLoadPublicLaptopWeights,
+} from './utils/civilNetAI';
 
 type AppTab = 'optimal' | 'universe';
 type ViewMode = 'split' | 'ceiling' | 'cartesian';
@@ -54,10 +58,24 @@ export default function App() {
   const [showAirflow, setShowAirflow] = useState<boolean>(true);
   const [showMoistureDaylight, setShowMoistureDaylight] = useState<boolean>(false);
   const [unitMode, setUnitMode] = useState<UnitMode>('units');
+  const [aiRevision, setAiRevision] = useState<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    void initWebGPUAccelerator();
+    void tryLoadPublicLaptopWeights().then((loaded) => {
+      if (loaded && active) {
+        setAiRevision((r) => r + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const solvedProject = useMemo(
     () => (hasProject ? solveCustomRoomProject(activeConfig) : null),
-    [activeConfig, hasProject]
+    [activeConfig, hasProject, aiRevision]
   );
   const mainRank1 = solvedProject?.mainRank1 ?? null;
   const activeLayout = mainRank1?.layout;
@@ -195,6 +213,7 @@ export default function App() {
         hasGeneratedPlan={hasProject}
         onGenerateProject={handleGenerateProject}
         onViewPlan={hasProject ? handleViewPlan : undefined}
+        onAiWeightsChanged={() => setAiRevision((r) => r + 1)}
       />
     );
   }

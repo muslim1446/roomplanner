@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { parseLengthInput } from './unitParser';
 import {
   BEDDING_PATTERN_OPTIONS,
@@ -8,12 +10,28 @@ import {
   FURNITURE_CATALOG_PRESETS,
   UNIVERSAL_BED_DATABASE,
 } from '../data/standardsDatabase';
-import { auditRoomFeasibility } from './universalPhysics';
+import {
+  auditRoomFeasibility,
+  convertConfigToUniversalFeatures,
+  evaluateUniversalLayout,
+  makeFurnitureSpecFromRequest,
+} from './universalPhysics';
 import { solveCustomRoomProject } from './universalSolver';
 import { createBlankRoomConfig, floorModuleLabel, getRoomReadiness, sanitizeProjectConfig } from './projectDefaults';
 import { ROOM_SOLUTION } from './roomMath';
 import { APPROVED_ALTERNATE_BLUEPRINTS, BAD_SCIENCE_BLUEPRINTS } from './arrangementUniverse';
 import { buildSnakeGuide } from './snakeGuide';
+import {
+  analyzeHumanWalkability,
+  isHumanWallBackedPose,
+  resolveCanonicalFrontAndDepthCm,
+} from './humanCirculation';
+import {
+  resetCivilNetToBuiltin,
+  scoreCandidateWithCivilNet,
+  setCustomCivilNetWeights,
+  validateCivilNetWeightsJSON,
+} from './civilNetAI';
 
 test('parseLengthInput accurately parses cm, m, mm, inches, compound ft+in, tiles, and rejects garbage', () => {
   assert.equal(parseLengthInput('280 cm', 'cm', 40).cm, 280);
@@ -231,4 +249,196 @@ test('BEDDING_PATTERN_OPTIONS exposes Minecraft, Marvel, Soccer, Plain, and IKEA
   assert.ok(keys.includes('ikea_stripe'));
   assert.ok(keys.includes('ikea_check'));
   assert.ok(keys.includes('ikea_dots'));
+});
+
+test('Human walkability BFS rejects Snake/Tetris layouts where a wardrobe traps access to the bed', () => {
+  const cfg = createPreservedMalaysiaTemplateConfig();
+  cfg.isPreservedTemplate = false;
+  cfg.room.width_cm = 280;
+  cfg.room.length_cm = 400;
+  cfg.room.tile_cm = 40;
+  const { doors, pillars } = convertConfigToUniversalFeatures(cfg);
+
+  // Place bed in top-right (x=1.5..6.25, y=6.0..9.75), then barricade across the room with wide wardrobes
+  const bed = makeFurnitureSpecFromRequest(cfg.furniture[0], 1.5, 6.0, 4.75, 3.75, 'W', 40);
+  const barrier1 = makeFurnitureSpecFromRequest(cfg.furniture[1], 0, 4.5, 3.5, 1.4, 'S', 40);
+  const barrier2 = makeFurnitureSpecFromRequest(cfg.furniture[2], 3.5, 4.5, 3.5, 1.4, 'S', 40);
+
+  const walk = analyzeHumanWalkability([bed, barrier1, barrier2], cfg, doors, pillars);
+  assert.equal(walk.allReachable, false, 'Trapped bed behind wardrobe barrier must fail walkability');
+  assert.ok(walk.unreachableItemIds.includes(bed.id));
+
+  const evaluated = evaluateUniversalLayout(cfg, [bed, barrier1, barrier2], 1, 'bad_science', 'Trap', '');
+  assert.ok(
+    evaluated.evaluated.violations.some((v) => v.discipline === 'Physical Geometry'),
+    'evaluateUniversalLayout must flag Physical Geometry violation when walking path is blocked'
+  );
+});
+
+test('Human-civilization orientation normalizes depth-first wardrobes and ensures wall-backed wide-front poses', () => {
+  const depthFirstWardrobe = {
+    id: 'w_depth_first',
+    name: 'Tall Wardrobe',
+    short_label: 'Wardrobe',
+    category: 'wardrobe_clothing' as const,
+    width_cm: 60,
+    length_cm: 120,
+    height_cm: 200,
+    clearance_cm: 65,
+    moistureSensitivity: 'textiles_clothes' as const,
+    orientationLock: 'any' as const,
+    needsPower: false,
+    maxCord_cm: 0,
+    needsDaylight: false,
+    avoidDirectGlare: false,
+    mustTouchWall: true,
+    avoidWetWall: false,
+    fitUnderWindowSill: false,
+  };
+  const resolved = resolveCanonicalFrontAndDepthCm(depthFirstWardrobe);
+  assert.equal(resolved.frontCm, 120);
+  assert.equal(resolved.depthCm, 60);
+  assert.equal(resolved.swappedFromInput, true);
+
+  const starters = createStarterTemplates();
+  for (const tpl of starters.slice(1)) {
+    const res = solveCustomRoomProject(tpl);
+    assert.ok(res.mainRank1);
+    const W_u = tpl.room.width_cm / tpl.room.tile_cm;
+    const L_u = tpl.room.length_cm / tpl.room.tile_cm;
+    for (const item of res.mainRank1.layout.furniture) {
+      const req = tpl.furniture.find((r) => r.id === item.id);
+      if (req?.mustTouchWall) {
+        assert.equal(
+          isHumanWallBackedPose(item, req, W_u, L_u, 0.35),
+          true,
+          `${tpl.templateName} item ${item.id} (${item.front_dir}) must have its back against a wall, not sideways`
+        );
+      }
+    }
+  }
+});
+
+test('Flexible 3-tier solver solves dense tight bedrooms cleanly with 0 overlaps and connected human paths', () => {
+  const base = createPreservedMalaysiaTemplateConfig();
+  const tightConfig = {
+    ...base,
+    id: 'tight_dense_test',
+    templateName: 'Tight Dense 260x300 Room',
+    isPreservedTemplate: false,
+    room: {
+      ...base.room,
+      width_cm: 260,
+      length_cm: 300,
+      tile_cm: 40,
+    },
+    standards: {
+      ...base.standards,
+      occupantCount: 1 as const,
+      requireDualBedSideAccess: false,
+      corridorMin_cm: 45,
+    },
+    doors: [
+      {
+        ...base.doors[0],
+        offset_cm: 10,
+        width_cm: 80,
+      },
+    ],
+    windows: [
+      {
+        ...base.windows[0],
+        offset_cm: 80,
+        width_cm: 100,
+      },
+    ],
+    furniture: [
+      { ...base.furniture[0], width_cm: 140, length_cm: 190 }, // Full/Double bed
+      { ...base.furniture[1], width_cm: 80, length_cm: 50, clearance_cm: 55 }, // Wardrobe
+      { ...base.furniture[3], width_cm: 95, length_cm: 45, clearance_cm: 60 }, // Study desk
+      { ...base.furniture[4], width_cm: 90, length_cm: 40, clearance_cm: 50 }, // Low cabinet
+    ],
+  };
+
+  const res = solveCustomRoomProject(tightConfig);
+  assert.ok(res.mainRank1, 'Tight solvable 260x300 room must find a valid Rank #1 layout');
+  assert.equal(res.mainRank1.evaluated.overlaps.length, 0);
+  const { doors, pillars } = convertConfigToUniversalFeatures(tightConfig);
+  const walk = analyzeHumanWalkability(res.mainRank1.layout.furniture, tightConfig, doors, pillars, {
+    minHumanWidthCm: 36,
+    bedSideClearanceCm: 38,
+  });
+  assert.equal(walk.allReachable, true, 'Tight room Rank #1 must have 100% connected human walkability');
+});
+
+test('CivilNet-Spatial baseline weights load cleanly and rank human-sense wardrobe poses above sideways/wall-facing poses', () => {
+  const weightsPath = path.resolve(process.cwd(), 'public/models/spatial_civilization_ai.json');
+  const raw = JSON.parse(fs.readFileSync(weightsPath, 'utf-8'));
+  assert.equal(validateCivilNetWeightsJSON(raw), true);
+
+  const info = setCustomCivilNetWeights(raw);
+  assert.equal(info.source, 'laptop_trained');
+  assert.equal(info.paramCount, raw.paramCount);
+
+  const cfg = createPreservedMalaysiaTemplateConfig();
+  cfg.isPreservedTemplate = false;
+  const { windows, doors, sockets, fans, acUnits } = convertConfigToUniversalFeatures(cfg);
+  const wardrobeReq = FURNITURE_CATALOG_PRESETS.find((p) => p.presetKey === 'wardrobe_double')!;
+  const reqItem = {
+    id: 'w_test',
+    name: wardrobeReq.label,
+    short_label: wardrobeReq.short_label,
+    category: wardrobeReq.category,
+    width_cm: wardrobeReq.width_cm, // 120cm wide front
+    length_cm: wardrobeReq.length_cm, // 60cm deep
+    height_cm: wardrobeReq.height_cm,
+    clearance_cm: wardrobeReq.clearance_cm,
+    moistureSensitivity: wardrobeReq.moistureSensitivity,
+    orientationLock: wardrobeReq.orientationLock,
+    needsPower: wardrobeReq.needsPower,
+    maxCord_cm: wardrobeReq.maxCord_cm,
+    needsDaylight: wardrobeReq.needsDaylight,
+    avoidDirectGlare: wardrobeReq.avoidDirectGlare,
+    mustTouchWall: true,
+    avoidWetWall: true,
+    fitUnderWindowSill: false,
+  };
+
+  // Good pose: back flush against right wall (x1 = 7.0), facing West into room, 120cm front
+  const goodSpec = makeFurnitureSpecFromRequest(reqItem, 5.5, 4.0, 1.5, 3.0, 'W', 40);
+  // Nonsensical pose: sideways or facing directly into right wall (x1 = 7.0, front_dir = 'E')
+  const badSpec = makeFurnitureSpecFromRequest(reqItem, 5.5, 4.0, 1.5, 3.0, 'E', 40);
+
+  const goodPred = scoreCandidateWithCivilNet({
+    config: cfg,
+    req: reqItem,
+    cand: goodSpec,
+    placed: [],
+    remainingCount: 3,
+    localRh: 60,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+  const badPred = scoreCandidateWithCivilNet({
+    config: cfg,
+    req: reqItem,
+    cand: badSpec,
+    placed: [],
+    remainingCount: 3,
+    localRh: 60,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+
+  assert.ok(
+    goodPred.civilizationSense > badPred.civilizationSense,
+    `Expected good pose (${goodPred.civilizationSense.toFixed(3)}) > wall-facing trap (${badPred.civilizationSense.toFixed(3)})`
+  );
+  resetCivilNetToBuiltin();
 });
