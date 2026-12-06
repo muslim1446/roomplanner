@@ -96,6 +96,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
   const [confirmStartOver, setConfirmStartOver] = useState(false);
 
   const readiness = useMemo(() => getRoomReadiness(draft), [draft]);
+  const buildReady = readiness.ready && audit.canSolve;
   const bedCount = draft.furniture.filter((item) => item.category === 'sleep').length;
   const poweredCount = draft.furniture.filter((item) => item.needsPower).length;
   const code = BUILDING_CODES[draft.standards.codeStandard] ?? BUILDING_CODES.CUSTOM;
@@ -148,14 +149,14 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
       <section>
         <SectionHeading
           step="1"
-          title={readiness.ready ? 'Everything required is in place' : 'A few answers still need you'}
+          title={buildReady ? 'Everything required is in place' : 'A few answers still need you'}
           help={
-            readiness.ready
+            buildReady
               ? 'Nothing is missing. The build step will test every furniture arrangement against the geometry you entered.'
               : 'These are not vague warnings. Each line names the exact measurement or choice the solver still needs.'
           }
         />
-        {readiness.ready ? (
+        {buildReady ? (
           <div className="mt-3 flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs leading-relaxed text-emerald-950">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
             <div>
@@ -191,6 +192,15 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
               );
             })}
           </ul>
+        )}
+        {readiness.ready && !audit.canSolve && (
+          <div className="mt-2 rounded-lg border border-red-200 bg-red-50 p-3 text-xs leading-relaxed text-red-950">
+            <div className="font-bold">The engineering audit still finds a physical contradiction</div>
+            <p className="mt-0.5">
+              The individual answers are filled in, but they cannot all be true together. Read the
+              error notes below, then correct the room, opening, or furniture that is out of bounds.
+            </p>
+          </div>
         )}
       </section>
 
@@ -302,7 +312,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
           <button
             type="button"
             onClick={onBuild}
-            disabled={!readiness.ready || building}
+            disabled={!buildReady || building}
             className="inline-flex items-center justify-center gap-2 rounded-full bg-[#0058A3] px-6 py-3 text-sm font-bold text-white transition-colors hover:bg-[#004F93] disabled:cursor-not-allowed disabled:bg-[#A9BED2]"
           >
             {building ? (
@@ -329,10 +339,10 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
           )}
         </div>
 
-        {!readiness.ready && (
+        {!buildReady && (
           <p className="mt-3 text-xs font-semibold text-amber-800">
-            The build button unlocks after the missing answers above are filled in. Your current
-            draft is still saved.
+            The build button unlocks after every missing answer and audit error above is resolved.
+            Your current draft is still saved.
           </p>
         )}
         {buildError && (
