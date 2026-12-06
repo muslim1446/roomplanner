@@ -25,4 +25,4 @@ echo "Training your spatial AI model (usually ~45 to 90 seconds)..."
 $PY train_spatial_ai.py --output spatial_civilization_ai.json
 
 echo ""
-echo "DONE! Upload $(pwd)/spatial_civilization_ai.json inside the Room Planner website."
+echo "DONE! Review $(pwd)/spatial_civilization_ai.json before updating the bundled model artifact in source control."

@@ -1,7 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import { parseLengthInput } from './unitParser';
 import {
   BEDDING_PATTERN_OPTIONS,
@@ -29,11 +27,8 @@ import {
 import trainedCivilNetWeightsJson from '../data/trainedCivilNetWeights.json';
 import {
   getCivilNetRuntimeInfo,
-  resetCivilNetToBuiltin,
   scoreCandidateWithCivilNet,
-  setCustomCivilNetWeights,
   validateCivilNetWeightsJSON,
-  type CivilNetWeightsJSON,
 } from './civilNetAI';
 
 test('parseLengthInput accurately parses cm, m, mm, inches, compound ft+in, tiles, and rejects garbage', () => {
@@ -506,62 +501,3 @@ test('Laptop-trained CivilNet-Spatial (valR2=0.9985, 81539 params) is synchronou
   );
 });
 
-test('Causal AI Proof: Mutating CivilNet neural weights changes the solved room arrangement (zero hidden legacy heuristic)', () => {
-  resetCivilNetToBuiltin();
-  const base = createPreservedMalaysiaTemplateConfig();
-  const testCfg = {
-    ...base,
-    id: 'causal_ai_proof',
-    templateName: 'Causal AI Proof Room',
-    isPreservedTemplate: false,
-    furniture: base.furniture.slice(0, 4),
-  };
-
-  const resRealAi = solveCustomRoomProject(testCfg);
-  assert.ok(resRealAi.mainRank1, 'Real laptop-trained AI must solve cleanly');
-  const realPlacements = resRealAi.mainRank1.layout.furniture.map(
-    (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
-  );
-
-  // Also verify public/models/spatial_civilization_ai.json matches bundled trained weights
-  const publicWeightsPath = path.resolve(process.cwd(), 'public/models/spatial_civilization_ai.json');
-  const publicRaw = JSON.parse(fs.readFileSync(publicWeightsPath, 'utf-8')) as CivilNetWeightsJSON;
-  assert.equal(publicRaw.paramCount, 81539);
-
-  // Invert neural output weights (out_w, out_b) so the network scores opposite choices highest
-  const invertedWeights: CivilNetWeightsJSON = {
-    ...publicRaw,
-    version: '1.0.0-adversarial-inverted',
-    layers: {
-      ...publicRaw.layers,
-      out_w: publicRaw.layers.out_w.map((v) => -v),
-      out_b: publicRaw.layers.out_b.map((v) => -v),
-    },
-  };
-
-  try {
-    setCustomCivilNetWeights(invertedWeights);
-    const resInvertedAi = solveCustomRoomProject(testCfg);
-    assert.ok(resInvertedAi.mainRank1, 'Inverted AI should still return physically rigid placements');
-    const invertedPlacements = resInvertedAi.mainRank1.layout.furniture.map(
-      (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
-    );
-
-    assert.notDeepEqual(
-      realPlacements,
-      invertedPlacements,
-      'Solver placements MUST change when AI neural weights are inverted (proving 100% neural control with zero legacy fallback)'
-    );
-  } finally {
-    const restored = resetCivilNetToBuiltin();
-    assert.equal(restored.modelVersion, '1.0.0-laptop-trained');
-  }
-
-  // Verify deterministic reproducibility after restoring real laptop-trained weights
-  const resRestoredAi = solveCustomRoomProject(testCfg);
-  assert.ok(resRestoredAi.mainRank1);
-  const restoredPlacements = resRestoredAi.mainRank1.layout.furniture.map(
-    (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
-  );
-  assert.deepEqual(restoredPlacements, realPlacements);
-});

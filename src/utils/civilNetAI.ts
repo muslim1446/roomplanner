@@ -73,7 +73,6 @@ export interface CivilNetPrediction {
 export interface CivilNetRuntimeInfo {
   modelVersion: string;
   source: 'laptop_trained';
-  isCustomUpload: boolean;
   trainedOn: string;
   paramCount: number;
   backend: 'webgpu' | 'cpu_float32';
@@ -108,8 +107,6 @@ interface CompiledCivilNet {
   outW: Float32Array;
   outB: Float32Array;
 }
-
-const CUSTOM_WEIGHTS_STORAGE_KEY = 'civilnet_spatial_custom_weights_v1';
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -194,62 +191,10 @@ function loadBundledLaptopTrainedModel(): CompiledCivilNet {
 }
 
 const BUNDLED_MODEL: CompiledCivilNet = loadBundledLaptopTrainedModel();
-let isCustomOverride = false;
-let activeModel: CompiledCivilNet = (() => {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const saved = window.localStorage.getItem(CUSTOM_WEIGHTS_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (validateCivilNetWeightsJSON(parsed) && !parsed.version.includes('baseline')) {
-          isCustomOverride = true;
-          return compileWeights(parsed);
-        }
-        window.localStorage.removeItem(CUSTOM_WEIGHTS_STORAGE_KEY);
-      }
-    }
-  } catch {
-    // Ignore storage read errors and use bundled laptop-trained model
-  }
-  return BUNDLED_MODEL;
-})();
+const activeModel: CompiledCivilNet = BUNDLED_MODEL;
 
 let webGpuReady = false;
 let webGpuAttempted = false;
-
-export function setCustomCivilNetWeights(json: CivilNetWeightsJSON): CivilNetRuntimeInfo {
-  if (!validateCivilNetWeightsJSON(json)) {
-    throw new Error('Invalid CivilNet-Spatial v1 weights file.');
-  }
-  activeModel = compileWeights(json);
-  isCustomOverride = true;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(CUSTOM_WEIGHTS_STORAGE_KEY, JSON.stringify(json));
-    }
-  } catch {
-    // Ignore quota errors
-  }
-  return getCivilNetRuntimeInfo();
-}
-
-export function resetCivilNetToBuiltin(): CivilNetRuntimeInfo {
-  activeModel = BUNDLED_MODEL;
-  isCustomOverride = false;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(CUSTOM_WEIGHTS_STORAGE_KEY);
-    }
-  } catch {
-    // Ignore
-  }
-  return getCivilNetRuntimeInfo();
-}
-
-export async function tryLoadPublicLaptopWeights(): Promise<boolean> {
-  // Laptop-trained weights are compiled synchronously into the bundle; nothing async required unless user overrides.
-  return true;
-}
 
 export async function initWebGPUAccelerator(): Promise<boolean> {
   if (webGpuAttempted) return webGpuReady;
@@ -273,7 +218,6 @@ export function getCivilNetRuntimeInfo(): CivilNetRuntimeInfo {
   return {
     modelVersion: activeModel.version,
     source: 'laptop_trained',
-    isCustomUpload: isCustomOverride,
     trainedOn: activeModel.trainedOn,
     paramCount: activeModel.paramCount,
     backend: webGpuReady ? 'webgpu' : 'cpu_float32',

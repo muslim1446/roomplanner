@@ -55,7 +55,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo SUCCESS: The target data file has been compiled:
+echo SUCCESS: The target data file has been compiled. Review it before updating the bundled model artifact:
 echo   %cd%\spatial_civilization_ai.json
 echo.
 echo Process complete.

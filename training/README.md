@@ -4,7 +4,7 @@ No heavy downloads, no GPU needed, and your laptop will stay smooth and cool.
 
 - **Time needed:** ~1 to 2 minutes
 - **Laptop load:** Uses 4 CPU threads max (leaves the other 4 threads free so Windows/browser never lag) and under 200 MB of your 16 GB RAM.
-- **Output:** One tiny file called `spatial_civilization_ai.json` (about 500 KB) that runs directly inside your web browser (using your GPU via WebGPU if available, or fast browser CPU automatically).
+- **Output:** One tiny file called `spatial_civilization_ai.json` (about 500 KB) for reviewing and updating the bundled model artifact.
 
 ## Windows (3 Simple Steps)
 1. If you don't already have Python, download it from **https://www.python.org/downloads/** and tick **"Add python.exe to PATH"** during install.
@@ -18,5 +18,5 @@ Open Terminal in the folder and run:
 bash run_on_mac_linux.sh
 ```
 
-## Load Into the Website
-In the Room Planner app, click **"AI Model"** in the top bar (or in the Guided Builder review screen) and upload `spatial_civilization_ai.json`.
+## Use in the Website
+The Room Planner uses its bundled, version-controlled AI weights. To update them, replace the bundled model artifact as part of a source change and rebuild the app; custom JSON uploads are not supported.

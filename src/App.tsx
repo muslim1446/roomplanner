@@ -31,7 +31,6 @@ import {
 } from './utils/projectPersistence';
 import {
   initWebGPUAccelerator,
-  tryLoadPublicLaptopWeights,
 } from './utils/civilNetAI';
 
 type AppTab = 'optimal' | 'universe';
@@ -58,24 +57,13 @@ export default function App() {
   const [showAirflow, setShowAirflow] = useState<boolean>(true);
   const [showMoistureDaylight, setShowMoistureDaylight] = useState<boolean>(false);
   const [unitMode, setUnitMode] = useState<UnitMode>('units');
-  const [aiRevision, setAiRevision] = useState<number>(0);
-
   useEffect(() => {
-    let active = true;
     void initWebGPUAccelerator();
-    void tryLoadPublicLaptopWeights().then((loaded) => {
-      if (loaded && active) {
-        setAiRevision((r) => r + 1);
-      }
-    });
-    return () => {
-      active = false;
-    };
   }, []);
 
   const solvedProject = useMemo(
     () => (hasProject ? solveCustomRoomProject(activeConfig) : null),
-    [activeConfig, hasProject, aiRevision]
+    [activeConfig, hasProject]
   );
   const mainRank1 = solvedProject?.mainRank1 ?? null;
   const activeLayout = mainRank1?.layout;
@@ -213,7 +201,6 @@ export default function App() {
         hasGeneratedPlan={hasProject}
         onGenerateProject={handleGenerateProject}
         onViewPlan={hasProject ? handleViewPlan : undefined}
-        onAiWeightsChanged={() => setAiRevision((r) => r + 1)}
       />
     );
   }

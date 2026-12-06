@@ -23,32 +23,85 @@ Core Capabilities   :
 
 from __future__ import annotations
 
+import os
+import sys
+
+# ==============================================================================
+# 0A. STDLIB ANTI-SHADOWING GUARD (PROTECTS AGAINST LOCAL string.py / random.py)
+# ==============================================================================
+def _sanitize_sys_path() -> None:
+    try:
+        script_dir = os.path.normcase(os.path.abspath(os.path.dirname(__file__)))
+    except Exception:
+        script_dir = ""
+    try:
+        cwd = os.path.normcase(os.path.abspath(os.getcwd()))
+    except Exception:
+        cwd = ""
+
+    blocked = {d for d in (script_dir, cwd) if d}
+    front: list[str] = []
+    tail: list[str] = []
+    for entry in sys.path:
+        if entry in ("", "."):
+            tail.append(entry)
+            continue
+        try:
+            norm = os.path.normcase(os.path.abspath(entry))
+        except Exception:
+            front.append(entry)
+            continue
+        if norm in blocked:
+            tail.append(entry)
+        else:
+            front.append(entry)
+    sys.path[:] = front + tail
+
+    # Purge any stdlib module that might have been shadowed before sanitization
+    try:
+        main_file = os.path.normcase(os.path.abspath(__file__))
+    except Exception:
+        main_file = ""
+    for mod_name, mod in list(sys.modules.items()):
+        if mod_name == "__main__" or mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        try:
+            norm_mf = os.path.normcase(os.path.abspath(mod_file))
+        except Exception:
+            continue
+        if norm_mf != main_file and any(norm_mf.startswith(d + os.sep) for d in blocked):
+            sys.modules.pop(mod_name, None)
+
+
+_sanitize_sys_path()
+
 import argparse
 import collections
 import ctypes
 import gc
 import hashlib
-import heapq
 import http.server
 import json
 import math
-import os
-import queue
 import random
 import re
 import shutil
 import signal
-import socket
 import struct
-import sys
 import threading
 import time
 import urllib.parse
+import warnings
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+warnings.filterwarnings("ignore", message=".*enable_nested_tensor.*")
+
 # ==============================================================================
-# 0. PRE-IMPORT CPU TOPOLOGY & BLAS/OPENMP OPTIMIZATION (RYZEN 5 7520U TUNED)
+# 0B. PRE-IMPORT CPU TOPOLOGY & BLAS/OPENMP OPTIMIZATION (RYZEN 5 7520U TUNED)
 # ==============================================================================
 
 def _detect_cpu_topology() -> Tuple[int, int]:
@@ -66,18 +119,18 @@ def _detect_cpu_topology() -> Tuple[int, int]:
                     cores.add((phys_id, line.split(":", 1)[1].strip()))
             if cores:
                 physical = len(cores)
-        elif sys.platform == "win32":
-            # Logical / SMT heuristic; verified accurately if psutil is installed later
-            if logical == 8:
-                physical = 4
+        elif sys.platform == "win32" and logical == 8:
+            physical = 4
     except Exception:
         pass
     return physical, logical
 
 
 PHYS_CORES, LOGICAL_CORES = _detect_cpu_topology()
-# Default initial OpenMP threads before runtime auto-bench: maximize compute without severe SMT thrash
-DEFAULT_COMPUTE_THREADS = max(1, min(LOGICAL_CORES, max(PHYS_CORES, LOGICAL_CORES - 1) if LOGICAL_CORES > 4 else LOGICAL_CORES))
+DEFAULT_COMPUTE_THREADS = max(
+    1,
+    min(LOGICAL_CORES, max(PHYS_CORES, LOGICAL_CORES - 1) if LOGICAL_CORES > 4 else LOGICAL_CORES),
+)
 
 # Keep GPU completely free for external GPU workloads; maximize CPU cleanly
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
@@ -98,10 +151,18 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import numpy as np
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError as exc:
+    sys.stderr.write(
+        f"[ERROR] Missing required neural runtime dependency ({exc}).\n"
+        f"Install PyTorch CPU with:\n"
+        f"  \"{sys.executable}\" -m pip install torch numpy --index-url https://download.pytorch.org/whl/cpu\n"
+    )
+    sys.exit(1)
 
 try:
     import psutil  # type: ignore
@@ -123,6 +184,13 @@ try:
 except Exception:
     transformers = None
     HAS_TRANSFORMERS = False
+
+_IO_LOCK = threading.Lock()
+
+
+def safe_print(*args: Any, **kwargs: Any) -> None:
+    with _IO_LOCK:
+        print(*args, **kwargs)
 
 
 # ==============================================================================
@@ -160,7 +228,7 @@ def save_language_safetensors(
     """Atomically write tensors + embedded language specification into .safetensors."""
     clean_tensors: Dict[str, torch.Tensor] = {}
     for k, v in tensors.items():
-        clean_tensors[k] = v.detach().to("cpu").contiguous()
+        clean_tensors[k] = v.detach().to("cpu").contiguous().clone()
 
     clean_meta: Dict[str, str] = {}
     for k, v in metadata.items():
@@ -185,7 +253,6 @@ def save_language_safetensors(
                 t = t.float()
             st_dtype, np_dtype = _TORCH_TO_ST_DTYPE[t.dtype]
             arr = np.ascontiguousarray(t.numpy().astype(np_dtype, copy=False))
-            # Enforce little-endian byte order per SafeTensors spec
             if arr.dtype.byteorder == ">":
                 arr = arr.byteswap().newbyteorder("<")
             raw = arr.tobytes(order="C")
@@ -272,9 +339,12 @@ def configure_low_latency_os_priority() -> str:
     try:
         if sys.platform == "win32":
             BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            ok = ctypes.windll.kernel32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS)
-            if ok:
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetPriorityClass.restype = ctypes.c_int
+            handle = k32.GetCurrentProcess()
+            if k32.SetPriorityClass(handle, BELOW_NORMAL_PRIORITY_CLASS):
                 return "Windows BELOW_NORMAL_PRIORITY_CLASS"
         elif hasattr(os, "nice"):
             cur = os.nice(0)
@@ -299,6 +369,15 @@ class HardwareWatchdog:
         self._cached_ram_pct = 0.0
         self._ema_step_ms = 20.0
         self._baseline_step_ms: Optional[float] = None
+        if sys.platform == "win32":
+            try:
+                k32 = ctypes.windll.kernel32
+                k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+                k32.GlobalMemoryStatusEx.restype = ctypes.c_int
+                k32.GetSystemTimes.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+                k32.GetSystemTimes.restype = ctypes.c_int
+            except Exception:
+                pass
 
     def get_ram_percent(self) -> float:
         if HAS_PSUTIL:
@@ -390,7 +469,10 @@ class HardwareWatchdog:
         if self._baseline_step_ms is None:
             self._baseline_step_ms = step_ms
         else:
-            self._baseline_step_ms = min(self._baseline_step_ms * 1.0005, max(5.0, 0.995 * self._baseline_step_ms + 0.005 * step_ms))
+            self._baseline_step_ms = min(
+                self._baseline_step_ms * 1.0005,
+                max(5.0, 0.995 * self._baseline_step_ms + 0.005 * step_ms),
+            )
 
         ram = self.get_ram_percent()
         self._cached_ram_pct = ram
@@ -398,8 +480,6 @@ class HardwareWatchdog:
             gc.collect()
             return 0.05
 
-        # If latency spikes > 3x baseline (e.g., thermal throttling or heavy GPU driver contention),
-        # briefly yield a sliver of time so UI/GPU remains smooth, then resume full speed.
         if self._baseline_step_ms > 1.0 and self._ema_step_ms > self._baseline_step_ms * 3.2:
             return 0.006
         return 0.0
@@ -408,7 +488,6 @@ class HardwareWatchdog:
 def apply_torch_cpu_optimizations(num_threads: int) -> None:
     torch.set_num_threads(max(1, num_threads))
     try:
-        # Inter-op threads = 1 or 2 minimizes thread-pool contention during sequential steps
         torch.set_num_interop_threads(1 if num_threads <= 4 else 2)
     except RuntimeError:
         pass
@@ -422,52 +501,45 @@ def apply_torch_cpu_optimizations(num_threads: int) -> None:
 # 3. EPISTEMOLOGICALLY & EMPIRICALLY NOVEL LANGUAGE INVENTORY
 # ==============================================================================
 
-# Extensive multi-lingual / conlang collision blacklist so zero generated morphemes
-# overlap with known human or constructed language lexemes.
 _NATURAL_LANGUAGE_BLACKLIST = {
-    # English high-frequency & basic stems
     "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
     "our", "out", "day", "get", "has", "him", "his", "how", "man", "new", "now", "old", "see",
     "two", "way", "who", "boy", "did", "its", "let", "put", "say", "she", "too", "use", "run",
     "sun", "sky", "cat", "dog", "red", "blue", "big", "bad", "yes", "nah", "yea", "bro", "sis",
-    "man", "god", "law", "war", "art", "car", "eat", "sit", "top", "end", "far", "hot", "ice",
-    "joy", "key", "low", "map", "net", "oil", "pay", "raw", "sea", "tax", "van", "win", "zen",
-    "make", "good", "time", "year", "work", "know", "take", "come", "look", "want", "give",
-    "most", "find", "here", "many", "well", "only", "tell", "very", "even", "back", "life",
-    "love", "hate", "mind", "soul", "fire", "wind", "rain", "star", "moon", "word", "name",
-    "home", "tree", "hand", "head", "eyes", "feel", "hear", "walk", "talk", "read", "play",
-    "fast", "slow", "hard", "soft", "dark", "cold", "warm", "true", "real", "fake", "free",
-    "open", "shut", "move", "stop", "help", "need", "hope", "fear", "cool", "nice", "bruh",
-    "what", "when", "where", "which", "while", "with", "from", "that", "this", "they", "them",
-    "then", "than", "have", "will", "been", "were", "said", "each", "more", "some", "into",
-    "just", "like", "over", "such", "much", "also", "must", "down", "both", "high", "long",
-    # Spanish / French / Portuguese / Italian / Latin / German / Greek
+    "god", "law", "war", "art", "car", "eat", "sit", "top", "end", "far", "hot", "ice", "joy",
+    "key", "low", "map", "net", "oil", "pay", "raw", "sea", "tax", "van", "win", "zen", "make",
+    "good", "time", "year", "work", "know", "take", "come", "look", "want", "give", "most",
+    "find", "here", "many", "well", "only", "tell", "very", "even", "back", "life", "love",
+    "hate", "mind", "soul", "fire", "wind", "rain", "star", "moon", "word", "name", "home",
+    "tree", "hand", "head", "eyes", "feel", "hear", "walk", "talk", "read", "play", "fast",
+    "slow", "hard", "soft", "dark", "cold", "warm", "true", "real", "fake", "free", "open",
+    "shut", "move", "stop", "help", "need", "hope", "fear", "cool", "nice", "bruh", "what",
+    "when", "where", "which", "while", "with", "from", "that", "this", "they", "them", "then",
+    "than", "have", "will", "been", "were", "said", "each", "more", "some", "into", "just",
+    "like", "over", "such", "much", "also", "must", "down", "both", "high", "long",
     "los", "las", "del", "una", "uno", "con", "por", "para", "como", "pero", "mas", "sin",
     "que", "les", "des", "une", "est", "sur", "pas", "aux", "qui", "moi", "toi", "lui", "oui",
     "non", "bon", "mal", "mer", "sol", "eau", "feu", "air", "vie", "mot", "roi", "ami", "nix",
     "der", "die", "das", "und", "ist", "ein", "von", "mit", "auf", "fur", "aus", "bei", "ich",
-    "du", "wir", "ihr", "sie", "gut", "rot", "alt", "neu", "tag", "see", "uhr", "haus", "welt",
-    "ego", "lux", "pax", "rex", "lex", "vox", "nox", "via", "ita", "sic", "cum", "pro", "sub",
+    "du", "wir", "ihr", "sie", "gut", "rot", "alt", "neu", "tag", "uhr", "haus", "welt", "ego",
+    "lux", "pax", "rex", "lex", "vox", "nox", "via", "ita", "sic", "cum", "pro", "sub",
     "logos", "ethos", "pathos", "nous", "soma", "physis", "telos", "kairos", "chaos", "kosmos",
-    # Malay / Indonesian / Austronesian
     "aku", "kau", "dia", "kita", "kami", "ini", "itu", "ada", "tak", "tidak", "iya", "ya",
     "dan", "atau", "dari", "pada", "untuk", "yang", "akan", "bisa", "boleh", "mau", "nak",
-    "makan", "minum", "jalan", "tidur", "rumah", "orang", "hari", "air", "api", "angin",
-    "tanah", "langit", "bumi", "bulan", "bintang", "cinta", "kasih", "baik", "buruk", "lah",
-    "leh", "lor", "mah", "meh", "sia", "kena", "lepak", "shiok", "sian", "tapau", "macam",
-    # Japanese / Mandarin Pinyin / Korean Romaja / Arabic Translit
-    "kore", "sore", "are", "watashi", "boku", "kimi", "nani", "doko", "itsu", "dare", "kawaii",
-    "sugoi", "baka", "hontou", "arigato", "ohayo", "konnichiwa", "sayonara", "kami", "kokoro",
+    "makan", "minum", "jalan", "tidur", "rumah", "orang", "hari", "api", "angin", "tanah",
+    "langit", "bumi", "bulan", "bintang", "cinta", "kasih", "baik", "buruk", "lah", "leh",
+    "lor", "mah", "meh", "sia", "kena", "lepak", "shiok", "sian", "tapau", "macam",
+    "kore", "sore", "watashi", "boku", "kimi", "nani", "doko", "itsu", "dare", "kawaii",
+    "sugoi", "baka", "hontou", "arigato", "ohayo", "konnichiwa", "sayonara", "kokoro",
     "mizu", "kaze", "sora", "hoshi", "yama", "kawa", "hana", "tori", "inu", "neko", "ai", "ki",
     "shi", "ren", "tian", "di", "shan", "shui", "huo", "feng", "xin", "dao", "wo", "ni", "ta",
-    "men", "hao", "bu", "shi", "you", "mei", "zai", "lai", "qu", "kan", "ting", "shuo", "xiang",
-    "sarang", "annyeong", "gamsa", "mian", "oppa", "hyung", "noona", "chingu", "hana", "dul",
+    "men", "hao", "bu", "mei", "zai", "lai", "qu", "kan", "ting", "shuo", "xiang",
+    "sarang", "annyeong", "gamsa", "mian", "oppa", "hyung", "noona", "chingu", "dul",
     "salam", "shukran", "habibi", "yalla", "wallah", "mashallah", "inshallah", "qalb", "nur",
-    # Conlangs (Toki Pona / Esperanto / Klingon / Quenya)
     "toki", "pona", "jan", "mi", "sina", "ona", "li", "e", "lon", "tawa", "tan", "kepeken",
     "mute", "lili", "suli", "ike", "sona", "pali", "moku", "telo", "kasi", "suno", "mun",
     "kaj", "sed", "aux", "cxar", "estas", "estis", "estos", "bona", "malbona", "homo", "lingvo",
-    "qapla", "tlhIngan", "petaq", "nuqneh", "maj", "ghobe", "hislaH", "melae", "mellon",
+    "qapla", "tlhingan", "petaq", "nuqneh", "maj", "ghobe", "hislah", "melae", "mellon",
 }
 
 
@@ -510,7 +582,6 @@ class NovelLanguageInventory:
             for w in _NATURAL_LANGUAGE_BLACKLIST:
                 if len(w) >= 4 and (w in low or low in w):
                     return True
-        # Reject repetitive gibberish like "aaa" or "kkk"
         for i in range(len(low) - 2):
             if low[i] == low[i + 1] == low[i + 2]:
                 return True
@@ -528,10 +599,8 @@ class NovelLanguageInventory:
         for _ in range(500):
             harmony = self.rng.randint(0, 1)
             if role == "particle":
-                # Short crisp grammatical/aspectual morpheme (1 syllable, simple onset)
                 form = self._synth_syllable(harmony, complex_onset=False, allow_coda=(self.rng.random() < 0.35))
             elif role == "stem":
-                # Core conceptual stem (1 complex syllable or 2 short harmonic syllables)
                 if self.rng.random() < 0.68:
                     form = self._synth_syllable(harmony, complex_onset=True, allow_coda=True)
                 else:
@@ -539,20 +608,17 @@ class NovelLanguageInventory:
                     s2 = self._synth_syllable(harmony, complex_onset=False, allow_coda=True)
                     form = s1 + s2
             else:
-                # Abstract / compound morpheme (2-syllable harmonic contour)
                 s1 = self._synth_syllable(harmony, complex_onset=(self.rng.random() < 0.6), allow_coda=False)
                 s2 = self._synth_syllable(harmony, complex_onset=(self.rng.random() < 0.4), allow_coda=True)
                 form = s1 + s2
 
             if 2 <= len(form) <= 8 and form not in existing and not self._is_natural_collision(form):
                 return form
-        # Deterministic fallback guaranteed unique
         idx = len(existing)
         return f"q{idx:x}v"
 
     def _build_novel_lexicon(self) -> None:
         used = set()
-        # Mint an original language endonym
         for _ in range(100):
             h = self.rng.randint(0, 1)
             name = (
@@ -577,7 +643,6 @@ class NovelLanguageInventory:
             m = self._mint_unique_morpheme(role, used)
             used.add(m)
             self.morphemes.append(m)
-            # Paired deterministic 2-glyph symbolic sigil
             g1 = self.GLYPH_SYMBOLS[idx % len(self.GLYPH_SYMBOLS)]
             g2 = self.GLYPH_SYMBOLS[(idx * 7 + 13) % len(self.GLYPH_SYMBOLS)]
             self.glyphs.append(f"{g1}{g2}" if idx >= 64 else g1)
@@ -585,7 +650,6 @@ class NovelLanguageInventory:
         self.surface_to_id = {m.lower(): i for i, m in enumerate(self.morphemes) if i >= 2}
 
     def revive_morpheme(self, token_id: int) -> str:
-        """Mint a fresh novel morpheme when an unused token slot undergoes lexical genesis."""
         if token_id < 2 or token_id >= self.vocab_size:
             return self.morphemes[token_id]
         used = set(self.morphemes)
@@ -598,12 +662,11 @@ class NovelLanguageInventory:
         return new_form
 
     def render_utterance(self, token_ids: Sequence[int], join_flags: Sequence[bool]) -> Tuple[str, str, List[str]]:
-        """Render token sequence + agglutinative boundary flags into novel script & romanization."""
         words: List[str] = []
         glyph_words: List[str] = []
         tokens_clean: List[str] = []
         for idx, tid in enumerate(token_ids):
-            if tid == 1:  # <EOS>
+            if tid == 1:
                 break
             if tid < 2 or tid >= self.vocab_size:
                 continue
@@ -618,12 +681,9 @@ class NovelLanguageInventory:
             else:
                 words.append(m)
                 glyph_words.append(g)
-        roman = " ".join(words)
-        glyph_str = " ".join(glyph_words)
-        return roman, glyph_str, tokens_clean
+        return " ".join(words), " ".join(glyph_words), tokens_clean
 
     def parse_surface_utterance(self, text: str) -> Tuple[List[int], List[bool]]:
-        """Parse an invented-language surface string back into token IDs & join flags."""
         raw_words = text.strip().split()
         tids: List[int] = []
         joins: List[bool] = []
@@ -632,7 +692,6 @@ class NovelLanguageInventory:
             for pi, part in enumerate(parts):
                 tid = self.surface_to_id.get(part)
                 if tid is None:
-                    # Nearest edit-distance fallback within vocabulary
                     best_id, best_d = 2, 99
                     for cand, cid in self.surface_to_id.items():
                         if abs(len(cand) - len(part)) > 3:
@@ -688,8 +747,6 @@ def _levenshtein_small(a: str, b: str) -> int:
 # 4. COMPOSITIONAL WORLD GENERATOR + SLANG / DIALECT / TYPO CORRUPTION ENGINE
 # ==============================================================================
 
-# Used purely for generating diverse training pairs so the neural network learns
-# invariance across standard English, regional dialects, internet slang, and typos.
 SLANG_AND_DIALECT_VARIANTS: Dict[str, List[str]] = {
     "what are you doing right now": [
         "wut r u doin rn", "wyd rn", "wat u doing right now", "what u up to rn",
@@ -774,56 +831,26 @@ _QWERTY_ADJACENT = {
 }
 
 _INTERNET_TOKEN_REWRITES = {
-    "you": ["u", "ya", "yu"],
-    "are": ["r", "ar"],
-    "why": ["y"],
-    "because": ["bcz", "cuz", "bc", "cos"],
-    "before": ["b4"],
-    "for": ["4", "fr"],
-    "to": ["2"],
-    "too": ["2"],
-    "right": ["rite", "rt"],
-    "night": ["nite"],
-    "please": ["pls", "plz"],
-    "people": ["ppl"],
-    "really": ["rly", "rlly", "fr"],
-    "though": ["tho"],
-    "through": ["thru"],
-    "about": ["abt", "bout"],
-    "with": ["wit", "w/"],
-    "without": ["w/o"],
-    "tonight": ["2nite", "tn"],
-    "tomorrow": ["tmrw", "2moro"],
-    "today": ["2day"],
-    "message": ["msg"],
-    "something": ["smth", "sumthin"],
-    "someone": ["sm1", "sum1"],
-    "nothing": ["nun", "nthn"],
-    "going": ["goin", "gonna"],
-    "want": ["wanna"],
-    "have": ["hv"],
-    "great": ["gr8"],
-    "later": ["l8r"],
-    "what": ["wut", "wat", "wot"],
-    "that": ["tht", "dat"],
-    "this": ["dis", "ths"],
-    "the": ["da", "teh", "d"],
-    "and": ["n", "nd", "&"],
-    "love": ["luv", "<3"],
-    "know": ["kno", "no"],
-    "do not": ["dont", "donno", "dunno"],
-    "cannot": ["cant", "cnt"],
-    "will not": ["wont"],
-    "i am": ["im", "ima", "i'm"],
-    "we are": ["were", "we're"],
-    "they are": ["theyre", "der"],
-    "brother": ["bro", "bruh", "bruv"],
-    "friend": ["fam", "bestie", "mate", "homie"],
-    "good": ["gud", "fire", "solid", "shiok"],
-    "bad": ["mid", "trash", "wack", "sian"],
+    "you": ["u", "ya", "yu"], "are": ["r", "ar"], "why": ["y"],
+    "because": ["bcz", "cuz", "bc", "cos"], "before": ["b4"],
+    "for": ["4", "fr"], "to": ["2"], "too": ["2"],
+    "right": ["rite", "rt"], "night": ["nite"], "please": ["pls", "plz"],
+    "people": ["ppl"], "really": ["rly", "rlly", "fr"], "though": ["tho"],
+    "through": ["thru"], "about": ["abt", "bout"], "with": ["wit", "w/"],
+    "without": ["w/o"], "tonight": ["2nite", "tn"], "tomorrow": ["tmrw", "2moro"],
+    "today": ["2day"], "message": ["msg"], "something": ["smth", "sumthin"],
+    "someone": ["sm1", "sum1"], "nothing": ["nun", "nthn"],
+    "going": ["goin", "gonna"], "want": ["wanna"], "have": ["hv"],
+    "great": ["gr8"], "later": ["l8r"], "what": ["wut", "wat", "wot"],
+    "that": ["tht", "dat"], "this": ["dis", "ths"], "the": ["da", "teh", "d"],
+    "and": ["n", "nd", "&"], "love": ["luv", "<3"], "know": ["kno", "no"],
+    "do not": ["dont", "donno", "dunno"], "cannot": ["cant", "cnt"],
+    "will not": ["wont"], "i am": ["im", "ima", "i'm"],
+    "we are": ["were", "we're"], "they are": ["theyre", "der"],
+    "brother": ["bro", "bruh", "bruv"], "friend": ["fam", "bestie", "mate", "homie"],
+    "good": ["gud", "fire", "solid", "shiok"], "bad": ["mid", "trash", "wack", "sian"],
     "very": ["mad", "hella", "af", "super", "gila"],
-    "yes": ["yea", "yeah", "yup", "yass", "bet"],
-    "no": ["nah", "nope", "naur"],
+    "yes": ["yea", "yeah", "yup", "yass", "bet"], "no": ["nah", "nope", "naur"],
 }
 
 _DIALECT_PREFIXES = ["", "", "", "yo ", "bro ", "bruh ", "ayo ", "ngl ", "tbh ", "lowkey ", "fr ", "listen ", "mate "]
@@ -831,14 +858,12 @@ _DIALECT_SUFFIXES = ["", "", "", " rn", " ngl", " fr", " tbh", " lol", " lmao", 
 
 
 def corrupt_english_realistically(clean_text: str, rng: random.Random, severity: float = 0.55) -> str:
-    """Apply realistic internet slang, dialect particles, phonetic spelling & keyboard typos."""
     low = clean_text.lower().strip()
     if low in SLANG_AND_DIALECT_VARIANTS and rng.random() < 0.72:
         text = rng.choice(SLANG_AND_DIALECT_VARIANTS[low])
     else:
         text = clean_text
 
-    # Multi-word phrase rewrites
     for k, vlist in _INTERNET_TOKEN_REWRITES.items():
         if " " in k and k in text.lower() and rng.random() < 0.5 * severity:
             text = re.sub(rf"\b{re.escape(k)}\b", rng.choice(vlist), text, flags=re.IGNORECASE)
@@ -853,29 +878,23 @@ def corrupt_english_realistically(clean_text: str, rng: random.Random, severity:
         else:
             nw = w
 
-        # Character-level realistic typos
         if len(nw) >= 3 and rng.random() < 0.42 * severity:
             chars = list(nw)
             op = rng.random()
             pos = rng.randint(0, len(chars) - 1)
             if op < 0.25 and len(chars) > 3:
-                # Adjacent transposition ("teh", "waht")
                 i = rng.randint(0, len(chars) - 2)
                 chars[i], chars[i + 1] = chars[i + 1], chars[i]
             elif op < 0.48 and len(chars) > 3:
-                # Vowel/letter drop ("smth", "wht")
                 vowels = [i for i, c in enumerate(chars[1:], 1) if c.lower() in "aeiou"]
                 del chars[rng.choice(vowels) if vowels else pos]
             elif op < 0.70:
-                # Keyboard slip
                 c_low = chars[pos].lower()
                 if c_low in _QWERTY_ADJACENT:
                     chars[pos] = rng.choice(_QWERTY_ADJACENT[c_low])
             elif op < 0.85:
-                # Emotional elongation ("soooo", "whyyyy")
                 chars.insert(pos, chars[pos] * rng.randint(1, 2))
             else:
-                # Leetspeak vowel swap
                 leet = {"e": "3", "a": "4", "o": "0", "i": "1", "s": "z"}
                 if chars[pos].lower() in leet:
                     chars[pos] = leet[chars[pos].lower()]
@@ -896,12 +915,7 @@ def corrupt_english_realistically(clean_text: str, rng: random.Random, severity:
 
 
 class SemanticWorldEngine:
-    """
-    Infinite compositional English semantic generator + experience replay buffer.
-    Produces trillions of structured sentences paired with 16-D compositional
-    semantic factor vectors so the emergent language learns genuine grammar,
-    morphology, and semantics continuously over 10-100+ years.
-    """
+    """Infinite compositional English generator + experience replay buffer."""
 
     AGENTS = [
         ("i", [0.8, 0.0, 0.0, 0.0]), ("you", [0.4, 0.7, 0.0, 0.0]),
@@ -935,12 +949,9 @@ class SemanticWorldEngine:
         ("for years", [0.2, 1.0, 0.2]), ("never", [0.0, -1.0, -0.5]),
     ]
     MODALITIES = [
-        ("", [1.0, 0.0, 0.0]),
-        ("maybe ", [0.4, 0.6, 0.0]),
-        ("certainly ", [1.0, 0.9, 0.2]),
-        ("please ", [0.6, 0.3, 0.9]),
-        ("i think ", [0.7, 0.5, 0.1]),
-        ("why do ", [0.0, 0.2, -1.0]),
+        ("", [1.0, 0.0, 0.0]), ("maybe ", [0.4, 0.6, 0.0]),
+        ("certainly ", [1.0, 0.9, 0.2]), ("please ", [0.6, 0.3, 0.9]),
+        ("i think ", [0.7, 0.5, 0.1]), ("why do ", [0.0, 0.2, -1.0]),
     ]
     ADJECTIVES = [
         ("good", 0.8), ("great", 0.95), ("bad", -0.8), ("weird", -0.1),
@@ -992,14 +1003,12 @@ class SemanticWorldEngine:
         )
         f[4] = 1.0 if any(w in low for w in ("tomorrow", "will", "gonna", "boutta")) else (-1.0 if any(w in low for w in ("yesterday", "was", "did")) else 0.0)
         f[5] = min(1.0, len(low) / 80.0)
-        # Stable semantic fingerprint features over remaining dimensions
         h = hashlib.blake2b(low.encode("utf-8"), digest_size=10).digest()
         for idx in range(6, 16):
             f[idx] = (h[idx - 6] / 127.5) - 1.0
         return f
 
     def sample_pair(self, complexity: float = 1.0) -> Tuple[str, str, List[float]]:
-        """Return (clean_canonical_english, messy_slang_typo_english, 16d_factors)."""
         r = self.rng.random()
         if r < 0.22:
             clean = self.rng.choice(list(SLANG_AND_DIALECT_VARIANTS.keys()))
@@ -1010,22 +1019,21 @@ class SemanticWorldEngine:
         elif r < 0.38 and len(self.replay) > 16:
             clean, factors = self.rng.choice(self.replay)
         elif r < 0.56:
-            # Conversational / descriptive / pragmatic clause
             adj, val = self.rng.choice(self.ADJECTIVES)
             ag, ag_f = self.rng.choice(self.AGENTS)
             mod, mod_f = self.rng.choice(self.MODALITIES)
             tense, t_f = self.rng.choice(self.TENSES)
             if mod == "why do ":
-                act, act_f = self.rng.choice(self.ACTIONS)
-                obj, obj_f = self.rng.choice(self.OBJECTS)
+                act, _ = self.rng.choice(self.ACTIONS)
+                obj, _ = self.rng.choice(self.OBJECTS)
                 clean = f"why do {ag if ag != 'i' else 'you'} {act} {obj}?"
             elif self.rng.random() < 0.5:
                 verb = "am" if ag == "i" else ("are" if ag in ("you", "we", "they") else "is")
                 neg = "not " if self.rng.random() < 0.22 else ""
                 clean = f"{mod}{ag} {verb} {neg}very {adj} {tense}".strip()
             else:
-                act, act_f = self.rng.choice(self.ACTIONS)
-                obj, obj_f = self.rng.choice(self.OBJECTS)
+                act, _ = self.rng.choice(self.ACTIONS)
+                obj, _ = self.rng.choice(self.OBJECTS)
                 clean = f"{mod}{ag} {act} {obj} {tense}".strip()
             factors = self._estimate_factors(clean)
             factors[3] = max(-1.0, min(1.0, 0.5 * factors[3] + 0.5 * val))
@@ -1033,7 +1041,6 @@ class SemanticWorldEngine:
             factors[10:13] = t_f
             factors[13:16] = mod_f
         else:
-            # Multi-clause recursive composition (scales with curriculum complexity)
             ag1, af1 = self.rng.choice(self.AGENTS)
             ac1, acf1 = self.rng.choice(self.ACTIONS)
             ob1, of1 = self.rng.choice(self.OBJECTS)
@@ -1073,15 +1080,6 @@ class SemanticWorldEngine:
 # ==============================================================================
 
 class SemanticTeacher:
-    """
-    Hybrid Semantic Teacher:
-      - If HuggingFace `transformers` is available (MiniLM or DistilBERT), loads it
-        in INT8 dynamically quantized CPU mode with an LRU embedding cache so clean
-        canonical anchors incur near-zero recurring overhead.
-      - Always pairs seamlessly with a built-in zero-dependency compositional oracle
-        when offline or when `transformers` is absent.
-    """
-
     def __init__(self, preference: str = "auto", cache_max: int = 8192) -> None:
         self.preference = preference
         self.cache: collections.OrderedDict[str, torch.Tensor] = collections.OrderedDict()
@@ -1096,7 +1094,6 @@ class SemanticTeacher:
     def _init_hf_teacher(self) -> None:
         if self.preference == "none" or not HAS_TRANSFORMERS:
             return
-        candidates = []
         if self.preference == "distilbert":
             candidates = ["distilbert-base-uncased"]
         elif self.preference == "minilm":
@@ -1112,7 +1109,6 @@ class SemanticTeacher:
                     mdl.eval()
                     for p in mdl.parameters():
                         p.requires_grad_(False)
-                    # Dynamic INT8 quantization on Linear layers for fast Ryzen CPU inference
                     try:
                         quant_mod = getattr(torch, "ao", None)
                         qfunc = quant_mod.quantization.quantize_dynamic if quant_mod else torch.quantization.quantize_dynamic
@@ -1186,7 +1182,6 @@ def _fnv1a_32(data: bytes, seed: int = 2166136261) -> int:
 
 
 def _phonetic_skeleton(word: str) -> str:
-    """Collapse vowels/duplicates & phonetic equivalences so typos/slang align."""
     w = re.sub(r"[^a-z0-9]", "", word.lower())
     if not w:
         return ""
@@ -1215,19 +1210,13 @@ def vectorize_english_inputs(
     max_hashes: int = 48,
     hash_vocab: int = 8192,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Convert arbitrary noisy UTF-8 strings into:
-      - byte_ids: [B, 128] (`0=PAD, 1=BOS, 2..257=raw UTF-8 bytes`)
-      - hash_ids: [B, 48]  (`0=PAD, 1..8192=multi-hash of words + phonetic skeletons + char 3-grams`)
-    Zero fixed-vocabulary failures on typos, slang, emojis, or dialects.
-    """
     bs = len(texts)
     byte_tensor = torch.zeros((bs, max_bytes), dtype=torch.long)
     hash_tensor = torch.zeros((bs, max_hashes), dtype=torch.long)
 
     for bi, txt in enumerate(texts):
         raw = txt.strip().encode("utf-8", errors="ignore")[: max_bytes - 1]
-        byte_tensor[bi, 0] = 1  # BOS guarantees at least 1 non-pad element
+        byte_tensor[bi, 0] = 1
         if raw:
             arr = torch.tensor([b + 2 for b in raw], dtype=torch.long)
             byte_tensor[bi, 1 : 1 + len(arr)] = arr
@@ -1254,7 +1243,6 @@ def vectorize_english_inputs(
 
 
 def encode_english_targets(texts: Sequence[str], max_len: int = 96) -> torch.Tensor:
-    """Target byte tensor for EnglishEchoDecoder (`0=PAD, 1=BOS, 2=EOS, 3..258=bytes`)."""
     bs = len(texts)
     out = torch.zeros((bs, max_len), dtype=torch.long)
     for bi, txt in enumerate(texts):
@@ -1279,9 +1267,14 @@ class DepthwiseSeparableResBlock1D(nn.Module):
         return x + h
 
 
-class MessyEnglishEncoder(nn.Module):
-    """Multi-Scale Byte-CNN + Phonetic/Subword Hash Transformer Encoder -> L2-normed z."""
+def _make_transformer_encoder(enc_layer: nn.TransformerEncoderLayer, num_layers: int) -> nn.TransformerEncoder:
+    try:
+        return nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
+    except TypeError:
+        return nn.TransformerEncoder(enc_layer, num_layers=num_layers)
 
+
+class MessyEnglishEncoder(nn.Module):
     def __init__(self, d_model: int = 256, hash_vocab: int = 8192, max_bytes: int = 128, max_hashes: int = 48) -> None:
         super().__init__()
         self.d_model = d_model
@@ -1307,7 +1300,7 @@ class MessyEnglishEncoder(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=4)
+        self.transformer = _make_transformer_encoder(enc_layer, num_layers=4)
         self.out_proj = nn.Sequential(
             nn.Linear(d_model * 2, d_model),
             nn.LayerNorm(d_model),
@@ -1322,10 +1315,10 @@ class MessyEnglishEncoder(nn.Module):
         b_feat = self.byte_proj(b_pool)
 
         b_valid = (byte_ids != 0).float().unsqueeze(1)
-        b_pad_mask = F.max_pool1d(b_valid, kernel_size=2, stride=2).squeeze(1) < 0.5  # [B, 64]
+        b_pad_mask = F.max_pool1d(b_valid, kernel_size=2, stride=2).squeeze(1) < 0.5
 
         h_feat = self.hash_emb(hash_ids) + self.hash_pos[:, : hash_ids.size(1), :]
-        h_pad_mask = hash_ids == 0  # [B, 48]
+        h_pad_mask = hash_ids == 0
 
         cls = self.cls_token.expand(bs, -1, -1)
         cls_mask = torch.zeros((bs, 1), dtype=torch.bool, device=byte_ids.device)
@@ -1345,8 +1338,6 @@ class MessyEnglishEncoder(nn.Module):
 
 
 class EmergentSpeaker(nn.Module):
-    """Translates continuous semantic latent z into a discrete emergent morpheme sequence."""
-
     def __init__(self, d_model: int = 256, vocab_size: int = 512, max_len: int = 12) -> None:
         super().__init__()
         self.d_model = d_model
@@ -1388,7 +1379,6 @@ class EmergentSpeaker(nn.Module):
             logits_t = self.out_head(joint)
             bound_t = self.bound_head(joint).squeeze(-1)
 
-            # Never emit <PAD>=0; guarantee at least 2 meaningful morphemes before <EOS>=1
             mask = torch.zeros_like(logits_t)
             mask[:, 0] = -1e4
             if t < 2:
@@ -1407,8 +1397,8 @@ class EmergentSpeaker(nn.Module):
             bounds_all.append(bound_t)
 
             inp = y_t @ codebook_weight
-            # Once <EOS>=1 is selected, subsequent slots are marked inactive
-            alive = alive * (1.0 - y_t[:, 1].detach() if greedy else (1.0 - y_t[:, 1]))
+            eos_prob = y_t[:, 1].detach() if greedy else y_t[:, 1]
+            alive = (alive * (1.0 - eos_prob)).clamp(0.0, 1.0)
 
         return (
             torch.stack(ys, dim=1),
@@ -1419,8 +1409,6 @@ class EmergentSpeaker(nn.Module):
 
 
 class EmergentListener(nn.Module):
-    """Independent neural listener reading ONLY discrete emergent tokens -> reconstructed z_hat."""
-
     def __init__(self, d_model: int = 256, max_len: int = 12) -> None:
         super().__init__()
         self.cls_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
@@ -1435,7 +1423,7 @@ class EmergentListener(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.transformer = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.transformer = _make_transformer_encoder(enc_layer, num_layers=2)
         self.out_proj = nn.Sequential(
             nn.Linear(d_model * 2, d_model),
             nn.LayerNorm(d_model),
@@ -1464,13 +1452,10 @@ class EmergentListener(nn.Module):
         cls_out = out[:, 0, :]
         w = alive.unsqueeze(-1)
         mean_out = (out[:, 1:, :] * w).sum(dim=1) / w.sum(dim=1).clamp(min=1.0)
-        z_hat = F.normalize(self.out_proj(torch.cat([cls_out, mean_out], dim=-1)), p=2, dim=-1)
-        return z_hat
+        return F.normalize(self.out_proj(torch.cat([cls_out, mean_out], dim=-1)), p=2, dim=-1)
 
 
 class EnglishEchoDecoder(nn.Module):
-    """Decodes Listener semantic representation z_hat back into normalized English UTF-8 bytes."""
-
     def __init__(self, d_model: int = 256, byte_vocab: int = 259) -> None:
         super().__init__()
         self.byte_emb = nn.Embedding(byte_vocab, 192, padding_idx=0)
@@ -1493,8 +1478,8 @@ class EnglishEchoDecoder(nn.Module):
     def decode_greedy(self, z_hat: torch.Tensor, max_len: int = 96) -> List[str]:
         bs = z_hat.size(0)
         h = torch.tanh(self.init_h(z_hat)).view(bs, 2, -1).transpose(0, 1).contiguous()
-        cur = torch.ones((bs, 1), dtype=torch.long, device=z_hat.device)  # BOS=1
-        collected = [[] for _ in range(bs)]
+        cur = torch.ones((bs, 1), dtype=torch.long, device=z_hat.device)
+        collected: List[List[int]] = [[] for _ in range(bs)]
         finished = [False] * bs
 
         for _ in range(max_len):
@@ -1520,8 +1505,6 @@ class EnglishEchoDecoder(nn.Module):
 
 
 class XenoglossiaModel(nn.Module):
-    """Complete End-to-End Emergent Language & Cross-Dialect Comprehension Model."""
-
     def __init__(
         self,
         d_model: int = 256,
@@ -1551,7 +1534,7 @@ class XenoglossiaModel(nn.Module):
         b_ids, h_ids = vectorize_english_inputs(texts)
         z, factors = self.encoder(b_ids, h_ids)
         cb = self.normalized_codebook()
-        y_disc, logits, b_logits, alive = self.speaker(z, cb, tau=0.5, hard=True, greedy=True)
+        y_disc, _, b_logits, alive = self.speaker(z, cb, tau=0.5, hard=True, greedy=True)
         b_probs = torch.sigmoid(b_logits)
         z_hat = self.listener(y_disc, cb, b_probs, alive)
         glosses = self.english_decoder.decode_greedy(z_hat)
@@ -1639,7 +1622,7 @@ class EvolutionEngine:
         self.trainer_path = self.save_dir / "xenoglossia_trainer.pt"
         self.archive_dir = self.save_dir / "milestones"
 
-        self.batch_size = batch_size
+        self.batch_size = max(2, batch_size)
         self.save_interval_sec = save_interval_sec
         self.log_interval_sec = log_interval_sec
         self.watchdog = HardwareWatchdog()
@@ -1652,7 +1635,6 @@ class EvolutionEngine:
         self.ema_encoder = MessyEnglishEncoder(d_model=256)
         self.anchor_speaker_logits_ref: Optional[Dict[str, torch.Tensor]] = None
 
-        # Shadow inference model for zero-stall interactive queries
         self.infer_model = XenoglossiaModel(d_model=256, vocab_size=512, max_len=12, teacher_dim=t_dim)
         self.infer_lock = threading.Lock()
 
@@ -1686,14 +1668,12 @@ class EvolutionEngine:
             apply_torch_cpu_optimizations(requested)
             return requested
 
-        # Micro-benchmark candidate thread counts on Ryzen 5 7520U (4C/8T) to pick peak throughput
         candidates = sorted(set([max(1, PHYS_CORES), max(1, LOGICAL_CORES - 2), max(1, LOGICAL_CORES - 1), LOGICAL_CORES]))
         best_t = DEFAULT_COMPUTE_THREADS
         best_sps = -1.0
         dummy_b, dummy_h = vectorize_english_inputs(["test benchmark input phrase"] * min(16, self.batch_size))
         for nt in candidates:
             apply_torch_cpu_optimizations(nt)
-            # Warmup
             for _ in range(2):
                 z, _ = self.model.encoder(dummy_b, dummy_h)
                 z.sum().backward()
@@ -1763,7 +1743,10 @@ class EvolutionEngine:
 
             if self.trainer_path.exists():
                 try:
-                    ckpt = torch.load(str(self.trainer_path), map_location="cpu", weights_only=False)
+                    try:
+                        ckpt = torch.load(str(self.trainer_path), map_location="cpu", weights_only=False)
+                    except TypeError:
+                        ckpt = torch.load(str(self.trainer_path), map_location="cpu")
                     if "optimizer" in ckpt:
                         self.optimizer.load_state_dict(ckpt["optimizer"])
                     if "scheduler" in ckpt:
@@ -1774,7 +1757,6 @@ class EvolutionEngine:
             pass
 
     def _extract_top_morpheme_gloss_hints(self) -> Dict[str, Any]:
-        """Probe representative concepts to inspect how the invented lexicon self-organized."""
         probes = [
             "yes", "no", "i", "you", "we", "good", "bad", "love", "time", "now",
             "why", "what", "help", "wait", "friend", "truth", "language", "cold", "hungry", "sleep",
@@ -1821,7 +1803,6 @@ class EvolutionEngine:
         }
         save_language_safetensors(self.st_path, tensors, metadata)
 
-        # Save companion optimizer state atomically
         tmp_tr = self.trainer_path.with_suffix(".pt.tmp")
         torch.save(
             {
@@ -1848,7 +1829,6 @@ class EvolutionEngine:
 
     @torch.inference_mode()
     def evaluate_topsim(self) -> float:
-        """Measure exact compositional Topographic Similarity (Spearman rho) on 28 held-out probes."""
         probes = [
             "i love this", "you love this", "we love this", "i hate this",
             "you hate this", "we hate this", "i understand now", "you understand now",
@@ -1879,7 +1859,6 @@ class EvolutionEngine:
             for j in range(i + 1, n):
                 sem_dists.append(1.0 - float(np.dot(z_np[i], z_np[j])))
                 si, sj = t_seqs[i], t_seqs[j]
-                # Normalized Levenshtein edit distance on emergent token IDs
                 la, lb = len(si), len(sj)
                 prev = list(range(lb + 1))
                 for ia, va in enumerate(si, 1):
@@ -1894,13 +1873,11 @@ class EvolutionEngine:
         return rho
 
     def _revive_dead_morphemes(self) -> int:
-        """Codebook Metabolism: re-seed extinct tokens & mint fresh non-human words."""
         usage = self.morpheme_ema_usage[2:]
         dead_mask = usage < 1e-4
         dead_indices = (torch.nonzero(dead_mask, as_tuple=False).squeeze(-1) + 2).tolist()
         if not dead_indices:
             return 0
-        # Limit revival per cycle so language evolves smoothly rather than fracturing
         to_revive = dead_indices[:8]
         alive_indices = (torch.nonzero(~dead_mask, as_tuple=False).squeeze(-1) + 2).tolist()
         if not alive_indices:
@@ -1923,7 +1900,6 @@ class EvolutionEngine:
         b_messy, h_messy = vectorize_english_inputs(messys)
         tgt_bytes = encode_english_targets(cleans)
 
-        # 1. Messy-vs-Clean Teacher & EMA Self-Distillation
         z_messy, f_pred = self.model.encoder(b_messy, h_messy)
         with torch.no_grad():
             z_clean_ema, _ = self.ema_encoder(b_clean, h_clean)
@@ -1932,7 +1908,6 @@ class EvolutionEngine:
         bs = z_messy.size(0)
         labels = torch.arange(bs, dtype=torch.long)
 
-        # Contrastive alignment: messy sentence must match its clean canonical meaning
         logits_mc = (z_messy @ z_clean_ema.T) / 0.08
         loss_invariance = F.cross_entropy(logits_mc, labels) + (1.0 - (z_messy * z_clean_ema).sum(dim=-1)).mean()
         loss_factors = F.mse_loss(f_pred, factors_target)
@@ -1940,56 +1915,48 @@ class EvolutionEngine:
         loss_teacher = torch.tensor(0.0)
         if teacher_vecs is not None:
             t_proj = F.normalize(self.model.teacher_proj(teacher_vecs), p=2, dim=-1)
-            # Relational similarity preservation + cosine alignment
             sim_t = teacher_vecs @ teacher_vecs.T
             sim_s = z_messy @ z_messy.T
             loss_teacher = (1.0 - (z_messy * t_proj).sum(dim=-1)).mean() + 2.0 * F.mse_loss(sim_s, sim_t)
 
-        # 2. Discrete Emergent Language Generation (Gumbel-Softmax Straight-Through)
-        # Cyclic annealing floor keeps discrete gradients alive for 100-year runs
         tau_gumbel = max(0.48, 1.15 - 0.65 * (0.5 * (1.0 - math.cos(math.pi * min(1.0, (self.step % 20000) / 8000.0)))))
         cb = self.model.normalized_codebook()
         y_disc, spk_logits, bound_logits, alive = self.model.speaker(z_messy, cb, tau=tau_gumbel, hard=True, greedy=False)
         bound_probs = torch.sigmoid(bound_logits)
 
-        # 3. Independent Listener Reconstruction -> Cycle Contrastive Consistency
         z_hat = self.model.listener(y_disc, cb, bound_probs, alive)
         cycle_cos = (z_messy.detach() * z_hat).sum(dim=-1).mean()
         logits_cycle = (z_hat @ z_messy.T) / 0.08
         loss_cycle = F.cross_entropy(logits_cycle, labels) + 1.5 * (1.0 - (z_messy * z_hat).sum(dim=-1)).mean()
 
-        # 4. Differentiable Topographic Isometry Loss (compositionality!)
-        lang_slots = (y_disc * alive.unsqueeze(-1)) @ cb  # [B, L, D]
-        lang_flat = F.normalize(lang_slots.reshape(bs, -1), p=2, dim=-1)
-        idx_i, idx_j = torch.triu_indices(bs, bs, offset=1)
-        d_sem = 1.0 - (z_messy @ z_messy.T)[idx_i, idx_j]
-        d_lang = 1.0 - (lang_flat @ lang_flat.T)[idx_i, idx_j]
-        ds_c = d_sem - d_sem.mean()
-        dl_c = d_lang - d_lang.mean()
-        corr_top = (ds_c * dl_c).sum() / (torch.sqrt((ds_c * ds_c).sum() * (dl_c * dl_c).sum()) + 1e-8)
-        loss_topsim = 1.0 - corr_top
+        if bs >= 2:
+            lang_slots = (y_disc * alive.unsqueeze(-1)) @ cb
+            lang_flat = F.normalize(lang_slots.reshape(bs, -1), p=2, dim=-1)
+            idx_i, idx_j = torch.triu_indices(bs, bs, offset=1)
+            d_sem = 1.0 - (z_messy @ z_messy.T)[idx_i, idx_j]
+            d_lang = 1.0 - (lang_flat @ lang_flat.T)[idx_i, idx_j]
+            ds_c = d_sem - d_sem.mean()
+            dl_c = d_lang - d_lang.mean()
+            corr_top = (ds_c * dl_c).sum() / (torch.sqrt((ds_c * ds_c).sum() * (dl_c * dl_c).sum()) + 1e-8)
+            loss_topsim = 1.0 - corr_top
+        else:
+            loss_topsim = torch.tensor(0.0)
 
-        # 5. Lexicon Entropy Balance, Anti-Repetition & Adaptive Length
         probs_spk = F.softmax(spk_logits, dim=-1)
         masked_probs = probs_spk * alive.unsqueeze(-1)
         marg_usage = masked_probs[:, :, 2:].sum(dim=(0, 1)) / alive.sum().clamp(min=1.0)
-        # Encourage diverse morpheme usage across active vocabulary (kl toward uniform over 510 morphemes)
         uniform_prior = 1.0 / 510.0
         loss_entropy = (marg_usage * torch.log((marg_usage + 1e-8) / uniform_prior)).sum()
-        # Discourage consecutive identical morphemes ("kavu kavu")
         consec_rep = (y_disc[:, 1:, 2:] * y_disc[:, :-1, 2:]).sum(dim=-1) * alive[:, 1:]
         loss_rep = consec_rep.mean()
-        # Encourage utterance length to scale smoothly with English length
         target_len = torch.clamp(torch.tensor([len(c.split()) * 1.15 for c in cleans], dtype=torch.float32), 2.5, 10.5)
         pred_len = alive.sum(dim=-1)
         loss_len = 0.04 * F.mse_loss(pred_len, target_len)
 
-        # Codebook hyperspherical uniformity (prevent prototype collapse)
         cb_sub = cb[2:130]
         sq_dist = torch.pdist(cb_sub, p=2).pow(2)
         loss_cb_unif = torch.log(torch.exp(-2.0 * sq_dist).mean() + 1e-8)
 
-        # 6. English Gloss Reconstruction Cross-Entropy
         dec_logits = self.model.english_decoder(z_hat, tgt_bytes)
         loss_recon = F.cross_entropy(
             dec_logits.reshape(-1, dec_logits.size(-1)),
@@ -1998,7 +1965,6 @@ class EvolutionEngine:
             label_smoothing=0.05,
         )
 
-        # 7. Iterated Learning Gentle Anchor Regularization (prevents catastrophic drift across generations)
         loss_anchor = torch.tensor(0.0)
         if self.anchor_speaker_logits_ref is not None and (self.step % 4 == 0):
             with torch.no_grad():
@@ -2028,7 +1994,6 @@ class EvolutionEngine:
         self.optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
 
-        # Verify gradients finite before stepping
         grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.2)
         if not torch.isfinite(grad_norm):
             raise FloatingPointError("Non-finite gradient norm detected")
@@ -2046,7 +2011,6 @@ class EvolutionEngine:
         return float(total_loss.item()), float(cycle_cos.item())
 
     def _run_generational_transmission(self) -> None:
-        """Iterated Learning: snapshot stable semantic anchors, revive dead codes, advance generation."""
         self.generation += 1
         self._revive_dead_morphemes()
         probes = [
@@ -2121,15 +2085,16 @@ class EvolutionEngine:
                 if not quiet_logs:
                     cpu_p = self.watchdog.get_system_cpu_percent()
                     ram_p = self.watchdog.get_ram_percent()
-                    sys.stdout.write(
-                        f"\n[EVOLVE step={self.step:,} gen={self.generation} lang={self.inventory.language_name}] "
-                        f"speed={self.steps_per_sec:.1f} step/s | loss={self.ema_loss:.3f} | "
-                        f"cycle_cos={self.ema_cycle_cos:.3f} | TopSim={topsim:.3f} | "
-                        f"lexicon={self.last_vocab_usage*100:.1f}% | CPU={cpu_p:.0f}% RAM={ram_p:.0f}%\n"
-                    )
-                    if sys.stdin.isatty():
-                        sys.stdout.write("You > ")
-                    sys.stdout.flush()
+                    with _IO_LOCK:
+                        sys.stdout.write(
+                            f"\n[EVOLVE step={self.step:,} gen={self.generation} lang={self.inventory.language_name}] "
+                            f"speed={self.steps_per_sec:.1f} step/s | loss={self.ema_loss:.3f} | "
+                            f"cycle_cos={self.ema_cycle_cos:.3f} | TopSim={topsim:.3f} | "
+                            f"lexicon={self.last_vocab_usage*100:.1f}% | CPU={cpu_p:.0f}% RAM={ram_p:.0f}%\n"
+                        )
+                        if sys.stdin.isatty():
+                            sys.stdout.write("You > ")
+                        sys.stdout.flush()
                 last_log = now
 
             yield_sec = self.watchdog.regulate(dt * 1000.0)
@@ -2262,19 +2227,19 @@ def start_http_api(engine: EvolutionEngine, host: str = "127.0.0.1", port: int =
 
 def _print_banner(engine: EvolutionEngine, priority_mode: str, http_port: Optional[int]) -> None:
     st = engine.get_stats()
-    print("=" * 76)
-    print(f"  XENOGLOSSIA — Autonomous Emergent Language AI  [{st['language_name']}]")
-    print("=" * 76)
-    print(f"  CPU Topology   : {PHYS_CORES} physical / {LOGICAL_CORES} logical | Optimal PyTorch Threads: {st['threads']}")
-    print(f"  Scheduling     : {priority_mode} (GPU untouched: CUDA/HIP disabled)")
-    print(f"  Teacher Mode   : {st['teacher']}")
-    print(f"  Tensor Output  : {st['safetensors_path']}")
-    print(f"  Resumed State  : step={st['step']:,} | gen={st['generation']} | TopSim={st['topsim_spearman']:.3f}")
+    safe_print("=" * 76)
+    safe_print(f"  XENOGLOSSIA — Autonomous Emergent Language AI  [{st['language_name']}]")
+    safe_print("=" * 76)
+    safe_print(f"  CPU Topology   : {PHYS_CORES} physical / {LOGICAL_CORES} logical | Optimal PyTorch Threads: {st['threads']}")
+    safe_print(f"  Scheduling     : {priority_mode} (GPU untouched: CUDA/HIP disabled)")
+    safe_print(f"  Teacher Mode   : {st['teacher']}")
+    safe_print(f"  Tensor Output  : {st['safetensors_path']}")
+    safe_print(f"  Resumed State  : step={st['step']:,} | gen={st['generation']} | TopSim={st['topsim_spearman']:.3f}")
     if http_port is not None:
-        print(f"  Local API      : http://127.0.0.1:{http_port}/echo?text=wut+r+u+doin+rn")
-    print("  Commands       : Type any messy English/slang/typo to echo, or:")
-    print("                   /stats  /vocab  /decode <novel text>  /save  /quit")
-    print("=" * 76)
+        safe_print(f"  Local API      : http://127.0.0.1:{http_port}/echo?text=wut+r+u+doin+rn")
+    safe_print("  Commands       : Type any messy English/slang/typo to echo, or:")
+    safe_print("                   /stats  /vocab  /decode <novel text>  /save  /quit")
+    safe_print("=" * 76)
 
 
 def main() -> None:
@@ -2298,10 +2263,10 @@ def main() -> None:
     if args.inspect:
         st_path = vault_dir / "xenoglossia_language.safetensors"
         if not st_path.exists():
-            print(f"No .safetensors found at {st_path}")
+            safe_print(f"No .safetensors found at {st_path}")
             return
         tensors, meta = load_language_safetensors(st_path)
-        print(json.dumps({
+        safe_print(json.dumps({
             "file": str(st_path.resolve()),
             "tensor_count": len(tensors),
             "language_name": meta.get("language_name"),
@@ -2325,10 +2290,9 @@ def main() -> None:
 
     if args.echo is not None:
         out = engine.interactive_echo(args.echo)
-        print(json.dumps(out, ensure_ascii=False, indent=2))
+        safe_print(json.dumps(out, ensure_ascii=False, indent=2))
         return
 
-    # Ensure initial self-contained .safetensors artifact exists immediately
     if not engine.st_path.exists():
         engine.save_checkpoint(milestone=False)
 
@@ -2356,47 +2320,52 @@ def main() -> None:
         else:
             while not engine.stop_event.is_set():
                 try:
-                    line = input("You > ").strip()
-                except EOFError:
-                    # Stay alive if terminal stdin closed unexpectedly
-                    while not engine.stop_event.is_set():
-                        time.sleep(0.5)
+                    with _IO_LOCK:
+                        sys.stdout.write("You > ")
+                        sys.stdout.flush()
+                    line = sys.stdin.readline()
+                    if line == "":
+                        while not engine.stop_event.is_set():
+                            time.sleep(0.5)
+                        break
+                    line = line.strip()
+                except (EOFError, KeyboardInterrupt):
                     break
                 if not line:
                     continue
-                if line == "/quit" or line == "/exit":
+                if line in ("/quit", "/exit"):
                     break
                 elif line == "/stats":
-                    print(json.dumps(engine.get_stats(), ensure_ascii=False, indent=2))
+                    safe_print(json.dumps(engine.get_stats(), ensure_ascii=False, indent=2))
                 elif line == "/save":
                     engine.save_checkpoint(milestone=True)
-                    print(f"[Saved atomic .safetensors -> {engine.st_path}]")
+                    safe_print(f"[Saved atomic .safetensors -> {engine.st_path}]")
                 elif line.startswith("/vocab"):
                     hints = engine._extract_top_morpheme_gloss_hints()
-                    print(f"[{engine.inventory.language_name} Emergent Lexicon Sample ({len(hints)} probed)]")
+                    safe_print(f"[{engine.inventory.language_name} Emergent Lexicon Sample ({len(hints)} probed)]")
                     for m, concept in list(hints.items())[:30]:
-                        print(f"  {m:<12} <-> semantic neighborhood: '{concept}'")
+                        safe_print(f"  {m:<12} <-> semantic neighborhood: '{concept}'")
                 elif line.startswith("/decode "):
                     q = line[len("/decode "):].strip()
                     dec = engine.interactive_decode(q)
-                    print(f"  Parsed Morphemes : {' '.join(dec['parsed_morphemes'])}")
-                    print(f"  Decoded English  : {dec['english_gloss']}")
+                    safe_print(f"  Parsed Morphemes : {' '.join(dec['parsed_morphemes'])}")
+                    safe_print(f"  Decoded English  : {dec['english_gloss']}")
                 elif line == "/help":
-                    print("  Commands: /stats | /vocab | /decode <novel text> | /save | /quit")
+                    safe_print("  Commands: /stats | /vocab | /decode <novel text> | /save | /quit")
                 else:
                     res = engine.interactive_echo(line)
-                    print(f"  [{engine.inventory.language_name}] : {res['invented_roman']}")
-                    print(f"  [Sigil Script] : {res['invented_glyphs']}")
-                    print(f"  [Listener Echo]: {res['listener_gloss']}  (cycle_sim={res['cycle_fidelity']:.3f})")
+                    safe_print(f"  [{engine.inventory.language_name}] : {res['invented_roman']}")
+                    safe_print(f"  [Sigil Script] : {res['invented_glyphs']}")
+                    safe_print(f"  [Listener Echo]: {res['listener_gloss']}  (cycle_sim={res['cycle_fidelity']:.3f})")
     finally:
-        print("\n[Shutting down cleanly & persisting final .safetensors...]")
+        safe_print("\n[Shutting down cleanly & persisting final .safetensors...]")
         engine.stop_and_save()
         if http_srv is not None:
             try:
                 http_srv.shutdown()
             except Exception:
                 pass
-        print(f"[Done. Language persisted at: {engine.st_path.resolve()}]")
+        safe_print(f"[Done. Language persisted at: {engine.st_path.resolve()}]")
 
 
 if __name__ == "__main__":
