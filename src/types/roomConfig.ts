@@ -17,6 +17,7 @@ export type ClimatePresetId =
   | 'custom';
 
 export type FloorFinishType =
+  | 'unspecified'
   | 'porcelain_tile'
   | 'wood_plank'
   | 'tatami_mat'
@@ -193,7 +194,7 @@ export interface CustomRoomProjectConfig {
     paperMoldMaxRh_pct: number;
     corridorMin_cm: number;
     accessibilityMode: AccessibilityMode;
-    occupantCount: 1 | 2;
+    occupantCount: 0 | 1 | 2;
     requireDualBedSideAccess: boolean;
     avoidFeetFacingWardrobe: boolean;
     avoidFeetFacingDoor: boolean;
