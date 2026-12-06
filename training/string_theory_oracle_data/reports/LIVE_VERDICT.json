@@ -1,0 +1,159 @@
+{
+  "cycle": 1,
+  "timestamp": "2026-12-06T19:48:22Z",
+  "headline_verdict": "MATHEMATICALLY & HOLOGRAPHICALLY TRUE; PHYSICAL REALIZATION UNVERIFIED",
+  "stats": {
+    "papers": 2052,
+    "analyzed": 114,
+    "fulltexts": 5,
+    "claims": 117,
+    "edges": 2110,
+    "sims": 12,
+    "anchors": 5
+  },
+  "harvest_counts_cycle": {
+    "arxiv": 24,
+    "inspire": 24,
+    "openalex": 18,
+    "s2": 0,
+    "crossref": 18,
+    "other": 583,
+    "fulltext": 1
+  },
+  "hardware": {
+    "cpu_pct": 18.9,
+    "cpu_mhz": 2801.0,
+    "mem_pct": 70.9,
+    "temp_c": null,
+    "disk_free_gb": 16.78,
+    "throttle_factor": 1.0,
+    "duty_sleep_s": 0.0112
+  },
+  "ai_backends": {
+    "teacher_nli": "onnx_int8:distilbert-base-uncased-mnli-ONNX",
+    "teacher_embedder": "onnx_int8:bge-small-en-v1.5",
+    "student_steps": 36,
+    "student_loss": 2.00116,
+    "teacher_student_agreement": 0.84853
+  },
+  "posterior": {
+    "p_string_physical_law": 0.24503,
+    "p_string_math_framework_only": 0.47188,
+    "p_rival_quantum_gravity": 0.10063,
+    "p_eft_or_new_paradigm": 0.18245,
+    "credible_intervals_90pct": {
+      "physical": [
+        0.1953,
+        0.2978
+      ],
+      "math_only": [
+        0.4117,
+        0.5326
+      ],
+      "rival_qg": [
+        0.067,
+        0.1399
+      ],
+      "eft_unresolved": [
+        0.1372,
+        0.2316
+      ]
+    }
+  },
+  "axis_scores_0_to_100": {
+    "Mathematical_Consistency": 46.73,
+    "BlackHole_Holography": 34.96,
+    "Standard_Model_Phenomenology": 47.93,
+    "Swampland_dS_Coherence": 75.29,
+    "Landscape_Predictivity": 64.92,
+    "Empirical_Confirmation": 26.93,
+    "Rival_QG_Strength": 26.03,
+    "Popper_Falsifiability": 60.9
+  },
+  "hypothesis_posteriors": {
+    "H_math_consistent": 0.4214,
+    "H_bh_entropy": 0.3496,
+    "H_physical_truth": 0.3775,
+    "H_experimental_confirm": 0.3837,
+    "H_experimental_null": 0.3313,
+    "H_ds_swampland": 0.3694,
+    "H_landscape_unfalsifiable": 0.4127,
+    "H_rival_qg_viable": 0.4332,
+    "H_rival_qg_flaw": 0.4419,
+    "H_sm_phenomenology": 0.398
+  },
+  "theory_leaderboard_0_to_100": {
+    "String_M_Theory": 42.47,
+    "Loop_Quantum_Gravity": 44.7,
+    "Asymptotic_Safety_QG": 33.83,
+    "Causal_Dynamical_Triangulations": 35.91,
+    "Causal_Set_Theory": 33.55,
+    "Emergent_Semiclassical_EFT": 52.07
+  },
+  "numerical_simulations": {
+    "cosmic_superstring_gw_pta_lvk": {
+      "parameters": {
+        "n_grid": 4774,
+        "pta_limit": 2.5e-09,
+        "lvk_limit": 5.8e-09
+      },
+      "observables": {
+        "parameter_space_survival_frac": 0.384,
+        "max_surviving_gmu": 1.636e-10
+      },
+      "consistency_score": 0.5111751152073732,
+      "consistency": 0.5111751152073732,
+      "tension_sigma": 1.9776497695852533,
+      "tension": 1.9776497695852533,
+      "run_at": "2026-12-06T19:47:34Z"
+    },
+    "rg_gauge_unification": {
+      "parameters": {
+        "lhc_gluino_bound_gev": 2300.0,
+        "samples": 65
+      },
+      "observables": {
+        "sm_mismatch_inv_alpha": 5.2908,
+        "mssm_best_mismatch_inv_alpha": 0.8238,
+        "best_msusy_gev": 2783.8,
+        "best_mgut_gev": 7261000000000000.0,
+        "ew_tuning_proxy": 12.4
+      },
+      "consistency_score": 0.6302415330555402,
+      "consistency": 0.6302415330555402,
+      "tension_sigma": 1.3556215673507772,
+      "tension": 1.3556215673507772,
+      "run_at": "2026-12-06T19:47:34Z"
+    },
+    "swampland_ds_moduli_mc": {
+      "parameters": {
+        "n_samples": 13323
+      },
+      "observables": {
+        "swampland_slope_ge_0.6_frac": 0.7708,
+        "metastable_ds_frac": 0.0054,
+        "quintessence_viable_window": 0.6336
+      },
+      "consistency_score": 0.6870020623032671,
+      "consistency": 0.6870020623032671,
+      "tension_sigma": 1.8332139368283946,
+      "tension": 1.8332139368283946,
+      "run_at": "2026-12-06T19:47:34Z"
+    },
+    "yukawa_extra_dimensions_eotwash": {
+      "parameters": {
+        "eot_wash_limit_um": 38.6
+      },
+      "observables": {
+        "dark_dim_survival_frac": 1.0,
+        "mm_scale_add_survival": 0.0
+      },
+      "consistency_score": 0.75,
+      "consistency": 0.75,
+      "tension_sigma": 1.9,
+      "tension": 1.9,
+      "run_at": "2026-12-06T19:47:34Z"
+    }
+  },
+  "empirical_anchors_count": 5
+}
