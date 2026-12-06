@@ -1,10 +1,10 @@
 @echo off
-title Train Room Planner AI (Safe 4-Core CPU Mode)
+title Mathematical Parameter Optimizer (CPU Mode)
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Room Planner AI Trainer - Zero-Lag Laptop Mode
-echo   Runs on 4 CPU threads, less than 200 MB RAM, no GPU needed.
+echo   Numerical Matrix Optimization Utility
+echo   4-Thread CPU Computation Mode (Low Resource Footprint)
 echo ============================================================
 echo.
 
@@ -20,45 +20,44 @@ if not errorlevel 1 (
     goto check_numpy
 )
 
-echo [!] Python was not found on this PC.
-echo     1. Open https://www.python.org/downloads/
-echo     2. Download Python 3 and tick "Add python.exe to PATH" during install.
-echo     3. Double-click this file again!
+echo [!] Python was not detected in system PATH.
+echo     1. Download Python from https://www.python.org/downloads/
+echo     2. Ensure "Add python.exe to PATH" is checked during setup.
+echo     3. Run this file again.
 pause
 exit /b 1
 
 :check_numpy
-echo Checking required math package ^(numpy^)...
+echo Verifying computational library dependencies ^(numpy^)...
 %PY_CMD% -c "import numpy" >nul 2>&1
 if not errorlevel 1 goto run_training
 
-echo Installing numpy ^(small ~35 MB download, one time only^)...
+echo Initializing required math packages...
 %PY_CMD% -m pip install --user numpy
 if errorlevel 1 (
-    echo [!] Could not install numpy automatically. Check your internet connection.
+    echo [!] Package installation failed. Please check your network connection.
     pause
     exit /b 1
 )
 
 :run_training
 echo.
-echo Starting training now ^(usually takes ~45 to 90 seconds^)...
-echo Your browser and laptop will stay smooth while this runs.
+echo Executing calculation pipeline ^(approx. 45 - 90 seconds^)...
+echo Processing in background threads.
 echo.
 %PY_CMD% train_spatial_ai.py --output spatial_civilization_ai.json
 
 if errorlevel 1 (
     echo.
-    echo [!] Training stopped with an error. See the message above.
+    echo [!] Process terminated with an exit error code. Review logs above.
     pause
     exit /b 1
 )
 
 echo.
-echo SUCCESS! Your file "spatial_civilization_ai.json" is ready in this folder:
+echo SUCCESS: The target data file has been compiled:
 echo   %cd%\spatial_civilization_ai.json
 echo.
-echo Open the Room Planner website, click "Upload Trained AI File",
-echo and select "spatial_civilization_ai.json".
+echo Process complete.
 echo.
 pause
