@@ -376,7 +376,7 @@ export const RoomStep: React.FC<StepProps> = ({ draft, tileCm, audit, update }) 
   );
 };
 
-export const ClimateStep: React.FC<StepProps> = ({ draft, update, notify }) => {
+export const ClimateStep: React.FC<StepProps> = ({ draft, audit, update, notify }) => {
   const standards = draft.standards;
 
   const applyCode = (codeId: BuildingCodeId) => {
