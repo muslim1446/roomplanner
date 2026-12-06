@@ -406,8 +406,13 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
     });
   }
 
-  // Same-wall overlap check for Doors + Windows + AC
-  const wallIntervals: Record<WallSide, { label: string; start: number; end: number; wallLen: number }[]> = {
+  // Same-wall overlap check for doors and windows. Two openings may share the
+  // same plan span only if they are vertically separated (for example a
+  // transom window above a door), so the check compares both axes.
+  const wallIntervals: Record<
+    WallSide,
+    { label: string; start: number; end: number; bottom: number; top: number; wallLen: number }[]
+  > = {
     top: [],
     bottom: [],
     left: [],
@@ -434,7 +439,14 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
         fixHint: 'Reduce door offset or width so it fits within the wall length.',
       });
     }
-    wallIntervals[d.wall].push({ label: d.label, start: d.offset_cm, end: d.offset_cm + d.width_cm, wallLen });
+    wallIntervals[d.wall].push({
+      label: d.label,
+      start: d.offset_cm,
+      end: d.offset_cm + d.width_cm,
+      bottom: 0,
+      top: d.height_cm,
+      wallLen,
+    });
   }
 
   for (const w of config.windows) {
@@ -457,18 +469,29 @@ export function auditRoomFeasibility(config: CustomRoomProjectConfig): Feasibili
         fixHint: 'Adjust window offset or width so it sits inside the wall span.',
       });
     }
-    wallIntervals[w.wall].push({ label: w.label, start: w.offset_cm, end: w.offset_cm + w.width_cm, wallLen });
+    wallIntervals[w.wall].push({
+      label: w.label,
+      start: w.offset_cm,
+      end: w.offset_cm + w.width_cm,
+      bottom: w.sill_cm,
+      top: w.sill_cm + w.height_cm,
+      wallLen,
+    });
   }
 
   (['top', 'bottom', 'left', 'right'] as WallSide[]).forEach((wall) => {
     const list = wallIntervals[wall].sort((a, b) => a.start - b.start);
     for (let i = 0; i < list.length - 1; i++) {
-      if (list[i].end > list[i + 1].start + 0.5) {
+      const horizontalOverlap = list[i].end > list[i + 1].start + 0.5;
+      const verticalOverlap = list[i].top > list[i + 1].bottom + 0.5 && list[i + 1].top > list[i].bottom + 0.5;
+      if (horizontalOverlap && verticalOverlap) {
+        canSolve = false;
         issues.push({
-          severity: 'warning',
+          severity: 'error',
           title: `Wall Feature Overlap on ${wall} Wall`,
-          detail: `"${list[i].label}" (${list[i].start} to ${list[i].end} cm) overlaps "${list[i + 1].label}" (${list[i + 1].start} to ${list[i + 1].end} cm).`,
-          fixHint: 'Adjust offsets on that wall so openings do not physically overlap.',
+          detail: `"${list[i].label}" (${list[i].start} to ${list[i].end} cm wide, ${list[i].bottom} to ${list[i].top} cm high) overlaps "${list[i + 1].label}" (${list[i + 1].start} to ${list[i + 1].end} cm wide, ${list[i + 1].bottom} to ${list[i + 1].top} cm high).`,
+          fixHint:
+            'Move one opening along the wall, or raise the window sill so the two openings no longer occupy the same wall area.',
         });
       }
     }

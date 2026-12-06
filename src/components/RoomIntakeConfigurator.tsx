@@ -72,6 +72,62 @@ function wallLength(config: CustomRoomProjectConfig, wall: string): number {
 }
 
 /**
+ * Openings may share a wall only when they are also separated vertically. A
+ * door and a floor-level window in the same wall span are not a "warning";
+ * they are a physically impossible wall.
+ */
+function getOpeningOverlapGaps(config: CustomRoomProjectConfig): string[] {
+  const gaps: string[] = [];
+  const walls = ['top', 'bottom', 'left', 'right'] as const;
+
+  for (const wall of walls) {
+    const intervals: {
+      label: string;
+      start: number;
+      end: number;
+      bottom: number;
+      top: number;
+    }[] = [];
+
+    for (const door of config.doors) {
+      if (door.wall !== wall || door.width_cm <= 0 || door.height_cm <= 0) continue;
+      intervals.push({
+        label: door.label || 'Door',
+        start: door.offset_cm,
+        end: door.offset_cm + door.width_cm,
+        bottom: 0,
+        top: door.height_cm,
+      });
+    }
+    for (const window of config.windows) {
+      if (window.wall !== wall || window.width_cm <= 0 || window.height_cm <= 0) continue;
+      intervals.push({
+        label: window.label || 'Window',
+        start: window.offset_cm,
+        end: window.offset_cm + window.width_cm,
+        bottom: window.sill_cm,
+        top: window.sill_cm + window.height_cm,
+      });
+    }
+
+    intervals.sort((a, b) => a.start - b.start);
+    for (let i = 0; i < intervals.length - 1; i++) {
+      const a = intervals[i];
+      const b = intervals[i + 1];
+      const horizontalOverlap = a.end > b.start + 0.5;
+      const verticalOverlap = a.top > b.bottom + 0.5 && b.top > a.bottom + 0.5;
+      if (horizontalOverlap && verticalOverlap) {
+        gaps.push(
+          `${a.label} and ${b.label} overlap on the ${wall} wall. Move one opening along the wall or raise the window sill.`
+        );
+      }
+    }
+  }
+
+  return gaps;
+}
+
+/**
  * A focused, human-readable gate for each step. The review screen uses the
  * broader readiness check; these gates only stop the user from walking past a
  * question that is still blank or physically impossible.
@@ -104,6 +160,7 @@ function getStepGaps(config: CustomRoomProjectConfig, step: GuideStep): string[]
         gaps.push(`${door.label || 'The door'} does not fit inside its chosen wall.`);
       }
     }
+    gaps.push(...getOpeningOverlapGaps(config));
   }
 
   if (step === 3) {
@@ -115,7 +172,13 @@ function getStepGaps(config: CustomRoomProjectConfig, step: GuideStep): string[]
       if (window.offset_cm < 0 || window.offset_cm + window.width_cm > wall + 0.5) {
         gaps.push(`${window.label || 'The window'} does not fit inside its chosen wall.`);
       }
+      if (window.sillKnown === false) {
+        gaps.push(
+          `Enter the sill height for ${window.label || 'the window'}. Type 0 for a floor-level sill.`
+        );
+      }
     }
+    gaps.push(...getOpeningOverlapGaps(config));
   }
 
   if (step === 4) {
@@ -171,6 +234,22 @@ function getStepGaps(config: CustomRoomProjectConfig, step: GuideStep): string[]
     }
   }
 
+  if (step === 6) {
+    for (const bed of config.furniture.filter((item) => item.category === 'sleep')) {
+      const label = bed.name.trim() || bed.short_label || 'The bed';
+      if (!bed.name.trim()) gaps.push('Give the bed a name.');
+      if (bed.width_cm <= 0 || bed.length_cm <= 0 || bed.height_cm <= 0) {
+        gaps.push(`Complete width, depth, and height for ${label}.`);
+        continue;
+      }
+      if (bed.clearanceKnown === false) {
+        gaps.push(
+          `Enter the front clearance for ${label}. Type 0 if the foot of the bed needs no access.`
+        );
+      }
+    }
+  }
+
   if (step === 7) {
     if (config.furniture.length === 0) {
       gaps.push('Add at least one piece of furniture, even if it is a blank custom piece.');
@@ -181,6 +260,11 @@ function getStepGaps(config: CustomRoomProjectConfig, step: GuideStep): string[]
       if (item.width_cm <= 0 || item.length_cm <= 0 || item.height_cm <= 0) {
         gaps.push(`Complete width, depth, and height for ${label}.`);
         continue;
+      }
+      if (item.clearanceKnown === false) {
+        gaps.push(
+          `Enter the front clearance for ${label}. Type 0 if the front genuinely needs no access.`
+        );
       }
       if (item.height_cm > room.ceiling_cm - 5 && room.ceiling_cm > 0) {
         gaps.push(`${label} is taller than the room can take with clearance.`);
@@ -750,17 +834,17 @@ export const RoomIntakeConfigurator: React.FC<RoomIntakeConfiguratorProps> = ({
                   </div>
                 </details>
 
-                <AnimatePresence mode="wait" initial={false}>
-                  <motion.div
-                    key={step}
-                    initial={{ opacity: 0, x: direction * 18 }}
-                    animate={{ opacity: 1, x: 0 }}
-                    exit={{ opacity: 0, x: direction * -18 }}
-                    transition={{ duration: 0.18, ease: 'easeOut' }}
-                  >
-                    {stepBody}
-                  </motion.div>
-                </AnimatePresence>
+                {/* The step body must swap immediately. An exit animation gate
+                    here can leave the previous step on screen when a browser
+                    throttles animation frames (for example an occluded tab). */}
+                <motion.div
+                  key={step}
+                  initial={{ opacity: 0, x: direction * 18 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  transition={{ duration: 0.18, ease: 'easeOut' }}
+                >
+                  {stepBody}
+                </motion.div>
               </main>
 
               <aside className="hidden lg:block">

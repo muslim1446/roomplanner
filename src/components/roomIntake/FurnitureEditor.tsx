@@ -134,10 +134,11 @@ export const FurnitureEditor: React.FC<FurnitureEditorProps> = ({
             id={`f-c-${item.id}`}
             label="Front clearance"
             valueCm={item.clearance_cm}
+            zeroIsSet={item.clearanceKnown !== false}
             tileCm={tileCm}
             minCm={0}
             maxCm={600}
-            onChangeCm={(cm) => onChange({ clearance_cm: cm })}
+            onChangeCm={(cm) => onChange({ clearance_cm: cm, clearanceKnown: true })}
             help="Enter 0 only if the front truly needs no access."
           />
         </div>

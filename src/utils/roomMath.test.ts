@@ -5,6 +5,9 @@ import {
   verifyLayoutIntegrity,
   rectsOverlap,
   minDistanceToPoint,
+  rectIntersectsDoorSweep,
+  bedSideAccessStatus,
+  type FurnitureSpec,
 } from './roomMath';
 
 test('verified room solution has zero overlaps, full clearances, and valid bounds', () => {
@@ -52,6 +55,119 @@ test('Door C inward-left swing arc is completely clear of all furniture', () => 
     const d = minDistanceToPoint(item, hx, hy);
     assert.ok(d > rad, `${item.id} too close to Door C swing: ${d}`);
   }
+});
+
+test('door sweep is an exact quarter-disc, not a full circle around the hinge', () => {
+  const bottomLeftHinged = {
+    wall: 'bottom',
+    hinge_u: [1, 0] as [number, number],
+    latch_u: [2, 0] as [number, number],
+    width_u: 1,
+    swing: 'inward_left',
+  };
+
+  assert.equal(
+    rectIntersectsDoorSweep({ x0_u: 1.2, y0_u: 0.1, x1_u: 1.8, y1_u: 0.4 }, bottomLeftHinged),
+    true,
+    'a rectangle inside the opening quadrant must be flagged'
+  );
+  assert.equal(
+    rectIntersectsDoorSweep({ x0_u: 0.1, y0_u: 0.1, x1_u: 0.6, y1_u: 0.4 }, bottomLeftHinged),
+    false,
+    'furniture behind the hinge is outside the quarter-disc'
+  );
+  assert.equal(
+    rectIntersectsDoorSweep({ x0_u: 1.1, y0_u: 1.05, x1_u: 1.5, y1_u: 1.2 }, bottomLeftHinged),
+    false,
+    'a rectangle beyond the leaf radius is outside the sweep'
+  );
+  assert.equal(
+    rectIntersectsDoorSweep(
+      { x0_u: 1.2, y0_u: 0.1, x1_u: 1.8, y1_u: 0.4 },
+      { ...bottomLeftHinged, swing: 'outward' }
+    ),
+    false,
+    'an outward door does not sweep the room interior'
+  );
+
+  const topRightHinged = {
+    wall: 'top',
+    hinge_u: [2, 10] as [number, number],
+    latch_u: [1, 10] as [number, number],
+    width_u: 1,
+    swing: 'inward_right',
+  };
+  assert.equal(
+    rectIntersectsDoorSweep({ x0_u: 1.4, y0_u: 9.5, x1_u: 1.8, y1_u: 9.8 }, topRightHinged),
+    true,
+    'mirrored hinge side must sweep the mirrored quadrant'
+  );
+});
+
+test('bed side access uses the real long sides and reports each obstruction', () => {
+  const bed = (overrides: Partial<FurnitureSpec> = {}): FurnitureSpec => ({
+    id: 'test-bed',
+    name: 'Test bed',
+    short_label: 'Bed',
+    category: 'sleep',
+    x0_u: 1.2,
+    y0_u: 1,
+    x1_u: 2.4,
+    y1_u: 3,
+    w_u: 1.2,
+    h_u: 2,
+    w_cm: 48,
+    h_cm: 80,
+    z_cm: 45,
+    front_dir: 'S',
+    clearance_cm: 60,
+    corners: [],
+    notes: '',
+    ...overrides,
+  });
+
+  const open = bedSideAccessStatus(bed(), [], 5, 4.5, 40, 40);
+  assert.equal(open.clear, true, 'a bed with both long sides inside the room is clear');
+  assert.equal(open.sides.length, 2);
+
+  const blocker: FurnitureSpec = {
+    ...bed(),
+    id: 'nightstand',
+    category: 'nightstand',
+    x0_u: 2.5,
+    y0_u: 1.5,
+    x1_u: 3.1,
+    y1_u: 2.5,
+    w_u: 0.6,
+    h_u: 1,
+    w_cm: 24,
+    h_cm: 40,
+    front_dir: 'W',
+  };
+  const blocked = bedSideAccessStatus(bed(), [blocker], 5, 4.5, 40, 40);
+  assert.equal(blocked.clear, false, 'a nightstand in one side zone must be reported');
+  assert.equal(blocked.sides.filter((side) => side.clear).length, 1);
+  assert.match(
+    blocked.sides.find((side) => !side.clear)?.reason ?? '',
+    /blocked by/i
+  );
+
+  const againstWall = bedSideAccessStatus(bed({ x0_u: 3.6, x1_u: 4.8 }), [], 5, 4.5, 40, 40);
+  assert.equal(againstWall.clear, false);
+  assert.match(
+    againstWall.sides.find((side) => !side.clear)?.reason ?? '',
+    /against a wall|outside the room/i
+  );
+
+  const horizontal = bedSideAccessStatus(
+    bed({ front_dir: 'E', x0_u: 1, y0_u: 1.2, x1_u: 3, y1_u: 2.4 }),
+    [],
+    5,
+    4.5,
+    40,
+    40
+  );
+  assert.equal(horizontal.clear, true, 'long-axis orientation must switch the zones to north/south');
 });
 
 test('rectsOverlap detects collision accurately', () => {

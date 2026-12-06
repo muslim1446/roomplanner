@@ -283,8 +283,8 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
               {technicalIssues.length === 1 ? 'note' : 'notes'})
             </summary>
             <p className="mt-1.5 text-xs leading-relaxed text-[#767676]">
-              Warnings do not always block a build, but they are real constraints. Read them before
-              you trust a layout.
+              Errors stop the build because the room cannot physically exist as entered. Warnings
+              do not stop it, but they are real constraints; read them before you trust a layout.
             </p>
             <div className="mt-3 space-y-2">
               {technicalIssues.map((issue, index) => (

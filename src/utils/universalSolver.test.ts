@@ -10,6 +10,7 @@ import {
 } from '../data/standardsDatabase';
 import { auditRoomFeasibility } from './universalPhysics';
 import { solveCustomRoomProject } from './universalSolver';
+import { createBlankRoomConfig, floorModuleLabel, getRoomReadiness, sanitizeProjectConfig } from './projectDefaults';
 import { ROOM_SOLUTION } from './roomMath';
 import { APPROVED_ALTERNATE_BLUEPRINTS, BAD_SCIENCE_BLUEPRINTS } from './arrangementUniverse';
 import { buildSnakeGuide } from './snakeGuide';
@@ -39,6 +40,46 @@ test('parseLengthInput accurately parses cm, m, mm, inches, compound ft+in, tile
 
   assert.equal(parseLengthInput('-50 cm', 'cm', 40).ok, false);
   assert.equal(parseLengthInput('abc', 'cm', 40).ok, false);
+});
+
+test('blank room config is truly blank, and wood plank asks for plank width rather than tile size', () => {
+  const blank = createBlankRoomConfig();
+
+  assert.equal(blank.templateName, '');
+  assert.equal(blank.room.width_cm, 0);
+  assert.equal(blank.room.length_cm, 0);
+  assert.equal(blank.room.ceiling_cm, 0);
+  assert.equal(blank.room.floorFinish, 'unspecified');
+  assert.equal(blank.room.tile_cm, 0);
+  assert.equal(blank.standards.occupantCount, 0);
+  assert.equal(blank.furniture.length, 0);
+  assert.equal(blank.doors.length, 0);
+  assert.equal(blank.windows.length, 0);
+
+  const blankReadiness = getRoomReadiness(blank);
+  assert.equal(blankReadiness.ready, false);
+  assert.ok(blankReadiness.blockers.includes('Choose the floor finish.'));
+  assert.ok(blankReadiness.blockers.includes('Tell us how many people sleep in the room.'));
+
+  const wood = sanitizeProjectConfig({
+    ...blank,
+    room: { ...blank.room, floorFinish: 'wood_plank', tile_cm: 0 },
+  });
+  const woodReadiness = getRoomReadiness(wood);
+  assert.ok(woodReadiness.blockers.includes('Add the plank width.'));
+  assert.equal(
+    woodReadiness.blockers.some((blocker) => /tile size/i.test(blocker)),
+    false,
+    'wood plank must never be described as a tile-size question'
+  );
+  assert.equal(floorModuleLabel('wood_plank'), 'Plank width');
+
+  const measuredWood = sanitizeProjectConfig({
+    ...wood,
+    room: { ...wood.room, tile_cm: 15 },
+  });
+  assert.equal(measuredWood.room.floorFinish, 'wood_plank');
+  assert.equal(measuredWood.room.tile_cm, 15);
 });
 
 test('Preserved 7x10 Malaysia template returns exact original Rank #1, Ranks #2-#5, and 5 Bad Science sets', () => {

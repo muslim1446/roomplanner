@@ -303,6 +303,7 @@ export const WindowsStep: React.FC<StepProps> = ({ draft, tileCm, audit, update,
           offset_cm: 0,
           width_cm: 0,
           sill_cm: 0,
+          sillKnown: false,
           height_cm: 0,
           openability: 'casement_100',
           compassFacing: 'N',
@@ -440,6 +441,7 @@ export const WindowsStep: React.FC<StepProps> = ({ draft, tileCm, audit, update,
                   id={`win-sill-${window.id}`}
                   label="Sill height from floor"
                   valueCm={window.sill_cm}
+                  zeroIsSet={window.sillKnown !== false}
                   tileCm={tileCm}
                   minCm={0}
                   maxCm={400}
@@ -447,12 +449,12 @@ export const WindowsStep: React.FC<StepProps> = ({ draft, tileCm, audit, update,
                     update((prev) => ({
                       ...prev,
                       windows: prev.windows.map((w) =>
-                        w.id === window.id ? { ...w, sill_cm: cm } : w
+                        w.id === window.id ? { ...w, sill_cm: cm, sillKnown: true } : w
                       ),
                     }))
                   }
                   suggestions={[
-                    { label: '0 cm, floor window', cm: 1 },
+                    { label: '0 cm, floor-level sill', cm: 0 },
                     { label: '75 cm', cm: 75 },
                     { label: '90 cm', cm: 90 },
                     { label: '110 cm', cm: 110 },

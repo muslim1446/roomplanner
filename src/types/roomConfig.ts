@@ -97,6 +97,8 @@ export interface WindowSpecInput {
   offset_cm: number;
   width_cm: number;
   sill_cm: number;
+  /** False only while a newly added window's sill has never been answered. 0 is a real sill. */
+  sillKnown?: boolean;
   height_cm: number;
   openability: WindowOpenability;
   compassFacing: CompassFacing;
@@ -150,6 +152,8 @@ export interface FurnitureRequestItem {
   length_cm: number;
   height_cm: number;
   clearance_cm: number;
+  /** False only while a newly added piece's front clearance has never been answered. 0 is real. */
+  clearanceKnown?: boolean;
   moistureSensitivity: MoistureSensitivity;
   orientationLock: OrientationLock;
   needsPower: boolean;

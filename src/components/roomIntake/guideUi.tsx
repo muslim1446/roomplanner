@@ -251,6 +251,8 @@ interface SmartMeasureProps {
   minCm?: number;
   maxCm?: number;
   onChangeCm: (cm: number) => void;
+  /** Set when 0 is a knowingly answered value rather than an empty field. */
+  zeroIsSet?: boolean;
   placeholder?: string;
   help?: string;
   gridUnitName?: string;
@@ -267,6 +269,7 @@ export const SmartMeasureInput: React.FC<SmartMeasureProps> = ({
   minCm = 1,
   maxCm = 3000,
   onChangeCm,
+  zeroIsSet = false,
   placeholder = 'e.g. 280, 2.8 m, 9 ft 2 in',
   help,
   gridUnitName,
@@ -274,17 +277,18 @@ export const SmartMeasureInput: React.FC<SmartMeasureProps> = ({
   required,
   className,
 }) => {
-  const [text, setText] = useState(() => (valueCm > 0 ? String(valueCm) : ''));
+  const showsValue = (cm: number) => cm > 0 || (zeroIsSet && cm === 0);
+  const [text, setText] = useState(() => (showsValue(valueCm) ? String(valueCm) : ''));
   const [error, setError] = useState<string | null>(null);
   const lastCommitted = useRef(valueCm);
 
   useEffect(() => {
     if (valueCm !== lastCommitted.current) {
-      setText(valueCm > 0 ? String(valueCm) : '');
+      setText(showsValue(valueCm) ? String(valueCm) : '');
       lastCommitted.current = valueCm;
       setError(null);
     }
-  }, [valueCm]);
+  }, [valueCm, zeroIsSet]);
 
   const commit = (raw: string) => {
     setText(raw);
@@ -295,6 +299,14 @@ export const SmartMeasureInput: React.FC<SmartMeasureProps> = ({
         lastCommitted.current = 0;
         onChangeCm(0);
       }
+      return;
+    }
+    // Zero is a real answer for a sill or front clearance. The shared parser
+    // treats zero as "missing", so handle the explicit zero case here.
+    if (minCm <= 0 && /^0(?:\.0+)?\s*(?:cm|centimetres?|centimeters?)?$/i.test(trimmed)) {
+      setError(null);
+      lastCommitted.current = 0;
+      onChangeCm(0);
       return;
     }
     const parsed = parseLengthInput(trimmed, 'cm', Math.max(1, tileCm || 1), {
@@ -310,14 +322,16 @@ export const SmartMeasureInput: React.FC<SmartMeasureProps> = ({
     }
   };
 
-  const helper =
-    valueCm > 0
-      ? `${round1(valueCm)} cm${
-          gridUnitName && tileCm > 0
-            ? ` = ${(valueCm / tileCm).toFixed(2)} ${gridUnitName}`
-            : ''
-        }`
-      : help ?? 'Not entered yet.';
+  // Zero is a real committed value for a sill or front clearance when the
+  // caller marks it as answered. Without that marker a zero is still "unset".
+  const hasValue = showsValue(valueCm) && !error;
+  const helper = hasValue
+    ? `${round1(valueCm)} cm${
+        valueCm > 0 && gridUnitName && tileCm > 0
+          ? ` = ${(valueCm / tileCm).toFixed(2)} ${gridUnitName}`
+          : ''
+      }`
+    : help ?? 'Not entered yet.';
 
   return (
     <Field label={label} htmlFor={id} help={helper} required={required} className={className}>
