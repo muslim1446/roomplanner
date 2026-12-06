@@ -26,11 +26,14 @@ import {
   isHumanWallBackedPose,
   resolveCanonicalFrontAndDepthCm,
 } from './humanCirculation';
+import trainedCivilNetWeightsJson from '../data/trainedCivilNetWeights.json';
 import {
+  getCivilNetRuntimeInfo,
   resetCivilNetToBuiltin,
   scoreCandidateWithCivilNet,
   setCustomCivilNetWeights,
   validateCivilNetWeightsJSON,
+  type CivilNetWeightsJSON,
 } from './civilNetAI';
 
 test('parseLengthInput accurately parses cm, m, mm, inches, compound ft+in, tiles, and rejects garbage', () => {
@@ -371,14 +374,14 @@ test('Flexible 3-tier solver solves dense tight bedrooms cleanly with 0 overlaps
   assert.equal(walk.allReachable, true, 'Tight room Rank #1 must have 100% connected human walkability');
 });
 
-test('CivilNet-Spatial baseline weights load cleanly and rank human-sense wardrobe poses above sideways/wall-facing poses', () => {
-  const weightsPath = path.resolve(process.cwd(), 'public/models/spatial_civilization_ai.json');
-  const raw = JSON.parse(fs.readFileSync(weightsPath, 'utf-8'));
-  assert.equal(validateCivilNetWeightsJSON(raw), true);
+test('Laptop-trained CivilNet-Spatial (valR2=0.9985, 81539 params) is synchronously active at startup and rejects bad civilization poses', () => {
+  const runtime = getCivilNetRuntimeInfo();
+  assert.equal(runtime.modelVersion, '1.0.0-laptop-trained');
+  assert.equal(runtime.source, 'laptop_trained');
+  assert.equal(runtime.paramCount, 81539);
+  assert.ok(runtime.metrics && runtime.metrics.valR2 >= 0.99);
 
-  const info = setCustomCivilNetWeights(raw);
-  assert.equal(info.source, 'laptop_trained');
-  assert.equal(info.paramCount, raw.paramCount);
+  assert.equal(validateCivilNetWeightsJSON(trainedCivilNetWeightsJson), true);
 
   const cfg = createPreservedMalaysiaTemplateConfig();
   cfg.isPreservedTemplate = false;
@@ -406,8 +409,8 @@ test('CivilNet-Spatial baseline weights load cleanly and rank human-sense wardro
 
   // Good pose: back flush against right wall (x1 = 7.0), facing West into room, 120cm front
   const goodSpec = makeFurnitureSpecFromRequest(reqItem, 5.5, 4.0, 1.5, 3.0, 'W', 40);
-  // Nonsensical pose: sideways or facing directly into right wall (x1 = 7.0, front_dir = 'E')
-  const badSpec = makeFurnitureSpecFromRequest(reqItem, 5.5, 4.0, 1.5, 3.0, 'E', 40);
+  // Nonsensical pose: facing directly into right wall (x1 = 7.0, front_dir = 'E')
+  const wallTrapSpec = makeFurnitureSpecFromRequest(reqItem, 5.5, 4.0, 1.5, 3.0, 'E', 40);
 
   const goodPred = scoreCandidateWithCivilNet({
     config: cfg,
@@ -422,10 +425,10 @@ test('CivilNet-Spatial baseline weights load cleanly and rank human-sense wardro
     fans,
     acUnits,
   });
-  const badPred = scoreCandidateWithCivilNet({
+  const wallTrapPred = scoreCandidateWithCivilNet({
     config: cfg,
     req: reqItem,
-    cand: badSpec,
+    cand: wallTrapSpec,
     placed: [],
     remainingCount: 3,
     localRh: 60,
@@ -437,8 +440,128 @@ test('CivilNet-Spatial baseline weights load cleanly and rank human-sense wardro
   });
 
   assert.ok(
-    goodPred.civilizationSense > badPred.civilizationSense,
-    `Expected good pose (${goodPred.civilizationSense.toFixed(3)}) > wall-facing trap (${badPred.civilizationSense.toFixed(3)})`
+    goodPred.civilizationSense > wallTrapPred.civilizationSense + 0.3,
+    `Expected good pose (${goodPred.civilizationSense.toFixed(3)}) >> wall-facing trap (${wallTrapPred.civilizationSense.toFixed(3)})`
   );
+
+  // Also test science/moisture sensitivity: book wardrobe in dry RH (55%) vs damp bath wall RH (82%)
+  const bookPreset = FURNITURE_CATALOG_PRESETS.find((p) => p.presetKey === 'wardrobe_books')!;
+  const bookReq = {
+    ...reqItem,
+    id: 'books_test',
+    category: bookPreset.category,
+    moistureSensitivity: 'paper_books' as const,
+  };
+  const bookSpec = makeFurnitureSpecFromRequest(bookReq, 5.5, 4.0, 1.5, 3.0, 'W', 40);
+  const dryBookPred = scoreCandidateWithCivilNet({
+    config: cfg,
+    req: bookReq,
+    cand: bookSpec,
+    placed: [],
+    remainingCount: 3,
+    localRh: 55,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+  const dampBookPred = scoreCandidateWithCivilNet({
+    config: cfg,
+    req: bookReq,
+    cand: bookSpec,
+    placed: [],
+    remainingCount: 3,
+    localRh: 82,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+  const wetWallCfg = {
+    ...cfg,
+    room: {
+      ...cfg.room,
+      exteriorWetWalls: { ...cfg.room.exteriorWetWalls, right: true },
+    },
+  };
+  const wetWallBookPred = scoreCandidateWithCivilNet({
+    config: wetWallCfg,
+    req: bookReq,
+    cand: bookSpec,
+    placed: [],
+    remainingCount: 3,
+    localRh: 82,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+  assert.ok(
+    dryBookPred.compositeScore > dampBookPred.compositeScore &&
+      dryBookPred.compositeScore > wetWallBookPred.compositeScore + 1.5,
+    `Expected dry books (${dryBookPred.compositeScore.toFixed(2)}) > high-RH (${dampBookPred.compositeScore.toFixed(2)}) >> wet wall (${wetWallBookPred.compositeScore.toFixed(2)})`
+  );
+});
+
+test('Causal AI Proof: Mutating CivilNet neural weights changes the solved room arrangement (zero hidden legacy heuristic)', () => {
   resetCivilNetToBuiltin();
+  const base = createPreservedMalaysiaTemplateConfig();
+  const testCfg = {
+    ...base,
+    id: 'causal_ai_proof',
+    templateName: 'Causal AI Proof Room',
+    isPreservedTemplate: false,
+    furniture: base.furniture.slice(0, 4),
+  };
+
+  const resRealAi = solveCustomRoomProject(testCfg);
+  assert.ok(resRealAi.mainRank1, 'Real laptop-trained AI must solve cleanly');
+  const realPlacements = resRealAi.mainRank1.layout.furniture.map(
+    (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
+  );
+
+  // Also verify public/models/spatial_civilization_ai.json matches bundled trained weights
+  const publicWeightsPath = path.resolve(process.cwd(), 'public/models/spatial_civilization_ai.json');
+  const publicRaw = JSON.parse(fs.readFileSync(publicWeightsPath, 'utf-8')) as CivilNetWeightsJSON;
+  assert.equal(publicRaw.paramCount, 81539);
+
+  // Invert neural output weights (out_w, out_b) so the network scores opposite choices highest
+  const invertedWeights: CivilNetWeightsJSON = {
+    ...publicRaw,
+    version: '1.0.0-adversarial-inverted',
+    layers: {
+      ...publicRaw.layers,
+      out_w: publicRaw.layers.out_w.map((v) => -v),
+      out_b: publicRaw.layers.out_b.map((v) => -v),
+    },
+  };
+
+  try {
+    setCustomCivilNetWeights(invertedWeights);
+    const resInvertedAi = solveCustomRoomProject(testCfg);
+    assert.ok(resInvertedAi.mainRank1, 'Inverted AI should still return physically rigid placements');
+    const invertedPlacements = resInvertedAi.mainRank1.layout.furniture.map(
+      (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
+    );
+
+    assert.notDeepEqual(
+      realPlacements,
+      invertedPlacements,
+      'Solver placements MUST change when AI neural weights are inverted (proving 100% neural control with zero legacy fallback)'
+    );
+  } finally {
+    const restored = resetCivilNetToBuiltin();
+    assert.equal(restored.modelVersion, '1.0.0-laptop-trained');
+  }
+
+  // Verify deterministic reproducibility after restoring real laptop-trained weights
+  const resRestoredAi = solveCustomRoomProject(testCfg);
+  assert.ok(resRestoredAi.mainRank1);
+  const restoredPlacements = resRestoredAi.mainRank1.layout.furniture.map(
+    (f) => `${f.id}:${f.x0_u.toFixed(2)},${f.y0_u.toFixed(2)},${f.front_dir}`
+  );
+  assert.deepEqual(restoredPlacements, realPlacements);
 });

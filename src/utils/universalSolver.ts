@@ -36,7 +36,10 @@ import {
   getHumanOrientationChoices,
   isHumanWallBackedPose,
 } from './humanCirculation';
-import { scoreCandidateWithCivilNet } from './civilNetAI';
+import {
+  scoreCandidateScalarWithCivilNet,
+} from './civilNetAI';
+import type { UniversalCeilingFan } from './roomMath';
 
 export interface SolvedProjectResult {
   config: CustomRoomProjectConfig;
@@ -196,6 +199,17 @@ function isPlacementRigidValid(
     if (p.category !== 'sleep' && p.clearance_cm > 0) {
       const pClr = getClearanceBox(p, tileCm);
       if (rectsOverlap(cand, pClr)) return false;
+    }
+  }
+
+  if (cand.category !== 'sleep') {
+    const nextPlaced = [...placed, cand];
+    for (const p of placed) {
+      if (p.category === 'sleep') {
+        if (!bedZonesFit(p, nextPlaced.filter((o) => o.id !== p.id), W_u, L_u, tileCm, requiredSides, sideClearanceCm)) {
+          return false;
+        }
+      }
     }
   }
 
@@ -418,7 +432,16 @@ function generateCandidateSlotsForItem(
   return candidates;
 }
 
-function scorePartialPlacement(
+interface ScoredCand {
+  cand: FurnitureSpec;
+  score: number;
+}
+
+/**
+ * 100% Neural Optimal Scoring via Laptop-Trained CivilNet-Spatial v1.
+ * Zero legacy hand-coded placement rules or heuristic fallbacks.
+ */
+function scoreOptimalWithCivilNet(
   cand: FurnitureSpec,
   req: FurnitureRequestItem,
   placed: FurnitureSpec[],
@@ -427,11 +450,99 @@ function scorePartialPlacement(
   windows: UniversalWallWindow[],
   doors: UniversalWallDoor[],
   sockets: UniversalWallSocket[],
-  fans: { x_cm: number; y_cm: number; blade_diameter_cm: number }[],
+  fans: UniversalCeilingFan[],
+  acUnits: { id: string; label: string; wall: 'top' | 'bottom' | 'left' | 'right'; x0_u: number; y0_u: number; x1_u: number; y1_u: number; throw_cm: number }[]
+): number {
+  const tile_cm = config.room.tile_cm;
+  const cxCm = ((cand.x0_u + cand.x1_u) * 0.5) * tile_cm;
+  const cyCm = ((cand.y0_u + cand.y1_u) * 0.5) * tile_cm;
+  let localRh = evaluateLocalRh(cxCm, cyCm, config, doors, windows);
+
+  const moistureSensitive =
+    req.moistureSensitivity === 'paper_books' ||
+    req.category === 'wardrobe_books' ||
+    req.category === 'bookshelf' ||
+    req.avoidWetWall;
+  if (moistureSensitive) {
+    const x0Cm = cand.x0_u * tile_cm;
+    const y0Cm = cand.y0_u * tile_cm;
+    const x1Cm = cand.x1_u * tile_cm;
+    const y1Cm = cand.y1_u * tile_cm;
+    localRh = Math.max(
+      localRh,
+      evaluateLocalRh(x0Cm, y0Cm, config, doors, windows),
+      evaluateLocalRh(x1Cm, y0Cm, config, doors, windows),
+      evaluateLocalRh(x1Cm, y1Cm, config, doors, windows),
+      evaluateLocalRh(x0Cm, y1Cm, config, doors, windows)
+    );
+  }
+
+  return scoreCandidateScalarWithCivilNet({
+    config,
+    req,
+    cand,
+    placed,
+    remainingCount,
+    localRh,
+    windows,
+    doors,
+    sockets,
+    fans,
+    acUnits,
+  });
+}
+
+/**
+ * Scores a completed or partial layout by averaging CivilNet-Spatial predictions across every piece
+ * inside the current room peer context.
+ */
+function scoreCompletedLayoutWithCivilNet(
+  placed: FurnitureSpec[],
+  config: CustomRoomProjectConfig,
+  windows: UniversalWallWindow[],
+  doors: UniversalWallDoor[],
+  sockets: UniversalWallSocket[],
+  fans: UniversalCeilingFan[],
   acUnits: { id: string; label: string; wall: 'top' | 'bottom' | 'left' | 'right'; x0_u: number; y0_u: number; x1_u: number; y1_u: number; throw_cm: number }[],
-  profile: ScoreProfile,
-  bedClrCm: number,
-  useAi = true
+  remainingCount = 0
+): number {
+  if (placed.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < placed.length; i++) {
+    const item = placed[i];
+    const req = config.furniture.find((f) => f.id === item.id);
+    if (!req) continue;
+    const peers = placed.filter((_, idx) => idx !== i);
+    sum += scoreOptimalWithCivilNet(
+      item,
+      req,
+      peers,
+      remainingCount,
+      config,
+      windows,
+      doors,
+      sockets,
+      fans,
+      acUnits
+    );
+  }
+  return sum / placed.length;
+}
+
+/**
+ * Anti-pattern generator score ONLY for the 5 "Avoid" educational contrast layouts.
+ * Never used for optimal placement or ranking.
+ */
+function scoreAntiPatternPlacement(
+  cand: FurnitureSpec,
+  placed: FurnitureSpec[],
+  config: CustomRoomProjectConfig,
+  windows: UniversalWallWindow[],
+  doors: UniversalWallDoor[],
+  sockets: UniversalWallSocket[],
+  fans: UniversalCeilingFan[],
+  profile: Exclude<ScoreProfile, 'optimal'>,
+  bedClrCm: number
 ): number {
   const { width_cm, length_cm, tile_cm } = config.room;
   const cxCm = ((cand.x0_u + cand.x1_u) / 2) * tile_cm;
@@ -440,37 +551,6 @@ function scorePartialPlacement(
 
   let s = 0;
 
-  // For optimal human+scientific placement, fuse CivilNet-Spatial AI prediction with exact physics
-  if (useAi && profile === 'optimal') {
-    const aiPred = scoreCandidateWithCivilNet({
-      config,
-      req,
-      cand,
-      placed,
-      remainingCount,
-      localRh,
-      windows,
-      doors,
-      sockets,
-      fans: fans.map((f, idx) => ({
-        id: `f-${idx}`,
-        label: 'Fan',
-        x_u: f.x_cm / tile_cm,
-        y_u: f.y_cm / tile_cm,
-        x_cm: f.x_cm,
-        y_cm: f.y_cm,
-        blade_diameter_cm: f.blade_diameter_cm,
-      })),
-      acUnits,
-    });
-    s += aiPred.compositeScore * 0.85;
-  }
-
-  // Wall alignment & corner packing tidiness bonus
-  const touchesBackWall = isHumanWallBackedPose(cand, { ...req, mustTouchWall: true }, width_cm / tile_cm, length_cm / tile_cm, 0.08);
-  if (touchesBackWall && cand.category !== 'prayer_mat') s += 14;
-
-  // Window blocking check
   const blocksWindow = windows.some((w) => {
     if (cand.z_cm <= w.sill_cm) return false;
     const wx = ((w.x0_u + w.x1_u) / 2) * tile_cm;
@@ -484,64 +564,37 @@ function scorePartialPlacement(
     if (cand.z_cm > 95 && blocksWindow) s += 320;
     else if (blocksWindow) s += 60;
     if (cand.z_cm <= 80 && blocksWindow) s -= 180;
-  } else {
-    if (blocksWindow) s -= 155;
+  } else if (blocksWindow) {
+    s -= 120;
   }
 
-  // Book / hygroscopic paper humidity scoring
   const isBooks = cand.moistureSensitivity === 'paper_books' || cand.category === 'wardrobe_books' || cand.category === 'bookshelf';
-  if (isBooks) {
-    if (profile === 'sabotage_mold') {
-      s += (localRh - 50) * 6.5;
-    } else {
-      if (localRh > config.standards.paperMoldMaxRh_pct) s -= (localRh - config.standards.paperMoldMaxRh_pct) * 12 + 80;
-      else s += (70 - localRh) * 2.2;
-    }
+  if (isBooks && profile === 'sabotage_mold') {
+    s += (localRh - 50) * 6.5;
   }
 
-  // Bed physics scoring
   if (cand.category === 'sleep') {
     if (profile === 'sabotage_bed_damp_feet') {
       s += (localRh - 55) * 4.5;
-    } else {
-      if (localRh > 72) s -= (localRh - 72) * 8 + 40;
-      else s += (75 - localRh) * 1.4;
-    }
-
-    if (fans.length > 0) {
+      if (isWallFootBlockedByWardrobe(cand, placed)) s += 90;
+    } else if (profile === 'sabotage_thermal' && fans.length > 0) {
       const fanDist = Math.min(...fans.map((f) => Math.hypot(cxCm - f.x_cm, cyCm - f.y_cm)));
-      if (profile === 'sabotage_thermal') {
-        s += fanDist * 0.65;
-      } else {
-        s -= fanDist * 0.45;
-      }
+      s += fanDist * 0.65;
     }
-
     if (config.standards.requireDualBedSideAccess) {
       const sideGap =
         cand.front_dir === 'W' || cand.front_dir === 'E'
           ? Math.min(cand.y0_u * tile_cm, length_cm - cand.y1_u * tile_cm)
           : Math.min(cand.x0_u * tile_cm, width_cm - cand.x1_u * tile_cm);
-      if (sideGap >= 45) s += 25;
-      else s -= 20;
-    }
-
-    if (profile === 'sabotage_bed_damp_feet') {
-      if (isWallFootBlockedByWardrobe(cand, placed)) s += 90;
-    } else if (config.standards.avoidFeetFacingWardrobe) {
-      if (isWallFootBlockedByWardrobe(cand, placed)) s -= 90;
+      if (sideGap >= 45) s += 20;
     }
   } else {
     const bed = placed.find((p) => p.category === 'sleep');
     if (bed && (cand.category.includes('wardrobe') || cand.category === 'bookshelf' || cand.z_cm >= 140)) {
-      const blocked = isWallFootBlockedByWardrobe(bed, [...placed, cand]);
-      if (profile === 'sabotage_bed_damp_feet') {
-        if (blocked) s += 110;
-      } else if (config.standards.avoidFeetFacingWardrobe && blocked) {
-        s -= 110;
+      if (profile === 'sabotage_bed_damp_feet' && isWallFootBlockedByWardrobe(bed, [...placed, cand])) {
+        s += 110;
       }
     }
-
     if (bed) {
       const zones = getBedSideAccessZones(bed, bedClrCm, tile_cm);
       if (zones.some(({ rect }) => rectsOverlap(cand, rect))) {
@@ -550,8 +603,7 @@ function scorePartialPlacement(
     }
   }
 
-  // Powered study desk cord distance + glare
-  if (cand.needsPower || cand.category === 'study') {
+  if (profile === 'sabotage_glare_cord' && (cand.needsPower || cand.category === 'study')) {
     if (sockets.length > 0) {
       const sockDist = Math.min(
         ...sockets.map((sk) => {
@@ -560,14 +612,8 @@ function scorePartialPlacement(
           return Math.hypot(dx, dy);
         })
       );
-      if (profile === 'sabotage_glare_cord') {
-        s += sockDist * 0.7;
-      } else {
-        s -= sockDist * 0.55;
-        if (sockDist <= 30) s += 25;
-      }
+      s += sockDist * 0.7;
     }
-
     if (windows.length > 0 && cand.category === 'study') {
       const winDist = Math.min(
         ...windows.map((w) => {
@@ -576,34 +622,7 @@ function scorePartialPlacement(
           return Math.hypot(cxCm - wx, cyCm - wy);
         })
       );
-      if (profile === 'sabotage_glare_cord') {
-        if (winDist < 95) s += 85;
-      } else {
-        if (winDist < 65) s -= 45;
-        else if (winDist <= 280) s += 18;
-      }
-    }
-  }
-
-  // Low cabinet under window sill bonus
-  if (cand.z_cm <= 85 && windows.length > 0) {
-    const nearLowWin = windows.some((w) => {
-      if (cand.z_cm >= w.sill_cm - 5) return false;
-      const wx = ((w.x0_u + w.x1_u) / 2) * tile_cm;
-      const wy = ((w.y0_u + w.y1_u) / 2) * tile_cm;
-      return Math.hypot(cxCm - wx, cyCm - wy) < 120;
-    });
-    if (nearLowWin && profile !== 'sabotage_window') s += 28;
-  }
-
-  // Nightstand adjacency next to bed headboard
-  if (cand.category === 'nightstand') {
-    const bed = placed.find((p) => p.category === 'sleep');
-    if (bed) {
-      const bCx = ((bed.x0_u + bed.x1_u) / 2) * tile_cm;
-      const bCy = ((bed.y0_u + bed.y1_u) / 2) * tile_cm;
-      const distBed = Math.hypot(cxCm - bCx, cyCm - bCy);
-      s += Math.max(0, 60 - distBed * 0.3);
+      if (winDist < 95) s += 85;
     }
   }
 
@@ -616,20 +635,26 @@ function scorePartialPlacement(
  */
 function selectDiversifiedSlots(slots: FurnitureSpec[], totalCap: number): FurnitureSpec[] {
   if (slots.length <= totalCap) return slots;
+  if (totalCap <= 0) return [];
   const byDir = new Map<string, FurnitureSpec[]>();
   for (const s of slots) {
     const list = byDir.get(s.front_dir) ?? [];
     list.push(s);
     byDir.set(s.front_dir, list);
   }
-  const perDirCap = Math.max(8, Math.floor(totalCap / Math.max(1, byDir.size)));
+  const dirLists = Array.from(byDir.values());
+  const minPerDir = Math.max(1, Math.floor(totalCap / Math.max(1, dirLists.length)));
   const picked: FurnitureSpec[] = [];
   const usedKeys = new Set<FurnitureSpec>();
 
-  for (const list of byDir.values()) {
-    for (const item of list.slice(0, perDirCap)) {
-      picked.push(item);
-      usedKeys.add(item);
+  for (let round = 0; round < minPerDir && picked.length < totalCap; round++) {
+    for (const list of dirLists) {
+      if (picked.length >= totalCap) break;
+      const item = list[round];
+      if (item && !usedKeys.has(item)) {
+        picked.push(item);
+        usedKeys.add(item);
+      }
     }
   }
   for (const item of slots) {
@@ -679,13 +704,56 @@ function orderFurnitureRequests(
   });
 }
 
+function buildBaseCandidateMap(
+  config: CustomRoomProjectConfig,
+  orderedReqs: FurnitureRequestItem[],
+  profile: ScoreProfile,
+  tier: SolverConstraintProfile
+): Map<string, ScoredCand[]> {
+  const { windows, doors, sockets, fans, acUnits, pillars } = convertConfigToUniversalFeatures(config);
+  const staticCandMap = new Map<string, ScoredCand[]>();
+
+  for (let i = 0; i < orderedReqs.length; i++) {
+    const req = orderedReqs[i];
+    const remainingCount = orderedReqs.length - 1 - i;
+    let rawSlots = generateCandidateSlotsForItem(req, config, windows, doors, sockets, fans, pillars, tier);
+
+    // Uniformly cap overly dense giant-room slot grids prior to neural scoring while preserving wall diversity
+    if (rawSlots.length > 140) {
+      rawSlots = selectDiversifiedSlots(rawSlots, 140);
+    }
+
+    const scored: ScoredCand[] = rawSlots.map((cand) => ({
+      cand,
+      score:
+        profile === 'optimal'
+          ? scoreOptimalWithCivilNet(cand, req, [], remainingCount, config, windows, doors, sockets, fans, acUnits)
+          : scoreAntiPatternPlacement(cand, [], config, windows, doors, sockets, fans, profile, tier.bedSideClearanceCm),
+    }));
+
+    scored.sort((a, b) => b.score - a.score);
+    const chosenSlots = selectDiversifiedSlots(
+      scored.map((s) => s.cand),
+      44
+    );
+    const scoreLookup = new Map<FurnitureSpec, number>(scored.map((s) => [s.cand, s.score]));
+    staticCandMap.set(
+      req.id,
+      chosenSlots.map((cand) => ({ cand, score: scoreLookup.get(cand) ?? 0 }))
+    );
+  }
+
+  return staticCandMap;
+}
+
 function runBeamSearch(
   config: CustomRoomProjectConfig,
   profile: ScoreProfile,
   strategy: OrderingStrategy,
   tier: SolverConstraintProfile,
   seedBias = 0,
-  beamWidth = 36
+  beamWidth = 8,
+  precomputedCandMap?: Map<string, ScoredCand[]>
 ): FurnitureSpec[][] {
   const { width_cm, length_cm, tile_cm } = config.room;
   const W_u = r3(width_cm / tile_cm);
@@ -695,22 +763,7 @@ function runBeamSearch(
   if (config.furniture.length === 0) return [[]];
 
   const orderedReqs = orderFurnitureRequests(config.furniture, profile, strategy);
-
-  const staticCandMap = new Map<string, FurnitureSpec[]>();
-  for (let i = 0; i < orderedReqs.length; i++) {
-    const req = orderedReqs[i];
-    const rawSlots = generateCandidateSlotsForItem(req, config, windows, doors, sockets, fans, pillars, tier);
-    rawSlots.sort((a, b) => {
-      const sa =
-        scorePartialPlacement(a, req, [], orderedReqs.length - 1 - i, config, windows, doors, sockets, fans, acUnits, profile, tier.bedSideClearanceCm, false) +
-        (seedBias > 0 ? Math.sin((a.x0_u * 3.1 + a.y0_u * 5.7 + seedBias) * 2.1) * 18 : 0);
-      const sb =
-        scorePartialPlacement(b, req, [], orderedReqs.length - 1 - i, config, windows, doors, sockets, fans, acUnits, profile, tier.bedSideClearanceCm, false) +
-        (seedBias > 0 ? Math.sin((b.x0_u * 3.1 + b.y0_u * 5.7 + seedBias) * 2.1) * 18 : 0);
-      return sb - sa;
-    });
-    staticCandMap.set(req.id, selectDiversifiedSlots(rawSlots, 84));
-  }
+  const staticCandMap = precomputedCandMap ?? buildBaseCandidateMap(config, orderedReqs, profile, tier);
 
   interface BeamNode {
     placed: FurnitureSpec[];
@@ -726,56 +779,18 @@ function runBeamSearch(
     const nextBeam: BeamNode[] = [];
 
     for (const node of beam) {
-      let scoredFast: { cand: FurnitureSpec; fastDelta: number }[] = [];
-      for (const cand of baseSlots) {
-        if (
-          !isPlacementRigidValid(
-            cand,
-            node.placed,
-            W_u,
-            L_u,
-            tile_cm,
-            doors,
-            pillars,
-            requiredBedSides(config),
-            tier.bedSideClearanceCm
-          )
-        ) {
-          continue;
-        }
-        const fastDelta =
-          scorePartialPlacement(
-            cand,
-            req,
-            node.placed,
-            remainingCount,
-            config,
-            windows,
-            doors,
-            sockets,
-            fans,
-            acUnits,
-            profile,
-            tier.bedSideClearanceCm,
-            false
-          ) + (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 16 : 0);
-        scoredFast.push({ cand, fastDelta });
-      }
+      const scoredCands: ScoredCand[] = [];
 
-      // Dynamic neighbor-flush fallback ONLY if static slots had <2 rigid-valid options
-      if (scoredFast.length < 2 && node.placed.length > 0) {
-        const dyn = generateCandidateSlotsForItem(
-          req,
-          config,
-          windows,
-          doors,
-          sockets,
-          fans,
-          pillars,
-          { ...tier, gridStepU: Math.min(tier.gridStepU, 0.25) },
-          node.placed
-        );
-        for (const cand of dyn) {
+      if (node.placed.length === 0) {
+        // First item already scored by AI/profile in baseSlots; apply seedBias jitter ONLY when exploring alternates (seedBias > 0)
+        for (const entry of baseSlots) {
+          const biasOffset =
+            seedBias > 0 ? Math.sin((entry.cand.x0_u * 3.1 + entry.cand.y0_u * 5.7 + seedBias) * 2.1) * 14 : 0;
+          scoredCands.push({ cand: entry.cand, score: entry.score + biasOffset });
+        }
+      } else {
+        for (const entry of baseSlots) {
+          const cand = entry.cand;
           if (
             !isPlacementRigidValid(
               cand,
@@ -791,55 +806,94 @@ function runBeamSearch(
           ) {
             continue;
           }
-          const fastDelta = scorePartialPlacement(
-            cand,
+          const nextPlaced = [...node.placed, cand];
+          const baseDelta =
+            profile === 'optimal'
+              ? scoreCompletedLayoutWithCivilNet(
+                  nextPlaced,
+                  config,
+                  windows,
+                  doors,
+                  sockets,
+                  fans,
+                  acUnits,
+                  remainingCount
+                )
+              : scoreAntiPatternPlacement(cand, node.placed, config, windows, doors, sockets, fans, profile, tier.bedSideClearanceCm);
+          const biasOffset =
+            seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * (profile === 'optimal' ? 3.5 : 12) : 0;
+          scoredCands.push({ cand, score: baseDelta + biasOffset });
+        }
+
+        // Dynamic neighbor-flush candidates when static slots yield < 6 rigid-valid options
+        if (scoredCands.length < 6) {
+          const dyn = generateCandidateSlotsForItem(
             req,
-            node.placed,
-            remainingCount,
             config,
             windows,
             doors,
             sockets,
             fans,
-            acUnits,
-            profile,
-            tier.bedSideClearanceCm,
-            false
+            pillars,
+            { ...tier, gridStepU: Math.min(tier.gridStepU, 0.25) },
+            node.placed
           );
-          scoredFast.push({ cand, fastDelta });
-          if (scoredFast.length >= 24) break;
+          const seenCand = new Set(
+            scoredCands.map((s) => `${s.cand.x0_u.toFixed(3)}_${s.cand.y0_u.toFixed(3)}_${s.cand.w_u.toFixed(3)}_${s.cand.front_dir}`)
+          );
+          for (const cand of dyn) {
+            const key = `${cand.x0_u.toFixed(3)}_${cand.y0_u.toFixed(3)}_${cand.w_u.toFixed(3)}_${cand.front_dir}`;
+            if (seenCand.has(key)) continue;
+            if (
+              !isPlacementRigidValid(
+                cand,
+                node.placed,
+                W_u,
+                L_u,
+                tile_cm,
+                doors,
+                pillars,
+                requiredBedSides(config),
+                tier.bedSideClearanceCm
+              )
+            ) {
+              continue;
+            }
+            seenCand.add(key);
+            const nextPlaced = [...node.placed, cand];
+            const dynDelta =
+              profile === 'optimal'
+                ? scoreCompletedLayoutWithCivilNet(
+                    nextPlaced,
+                    config,
+                    windows,
+                    doors,
+                    sockets,
+                    fans,
+                    acUnits,
+                    remainingCount
+                  )
+                : scoreAntiPatternPlacement(cand, node.placed, config, windows, doors, sockets, fans, profile, tier.bedSideClearanceCm);
+            scoredCands.push({ cand, score: dynDelta });
+            if (scoredCands.length >= 24) break;
+          }
         }
       }
 
-      scoredFast.sort((a, b) => b.fastDelta - a.fastDelta);
-      const shortlist = selectDiversifiedSlots(
-        scoredFast.map((s) => s.cand),
+      scoredCands.sort((a, b) => b.score - a.score);
+      const shortlistCands = selectDiversifiedSlots(
+        scoredCands.map((s) => s.cand),
         8
       );
+      const scoreLookup = new Map<FurnitureSpec, number>(scoredCands.map((s) => [s.cand, s.score]));
 
-      for (let sIdx = 0; sIdx < shortlist.length; sIdx++) {
-        const cand = shortlist[sIdx];
-        const useAiForCand = profile === 'optimal' && sIdx < 6;
-        const fullDelta =
-          scorePartialPlacement(
-            cand,
-            req,
-            node.placed,
-            remainingCount,
-            config,
-            windows,
-            doors,
-            sockets,
-            fans,
-            acUnits,
-            profile,
-            tier.bedSideClearanceCm,
-            useAiForCand
-          ) + (seedBias > 0 ? Math.cos((cand.x0_u + cand.y0_u + seedBias) * 1.9) * 14 : 0);
-
+      for (const cand of shortlistCands) {
         nextBeam.push({
           placed: [...node.placed, cand],
-          score: node.score + fullDelta,
+          score:
+            profile === 'optimal'
+              ? scoreLookup.get(cand) ?? 0
+              : node.score + (scoreLookup.get(cand) ?? 0),
         });
       }
     }
@@ -1019,40 +1073,28 @@ function runBacktrackingRescue(
       )
     );
 
-    valid.sort(
-      (a, b) =>
-        scorePartialPlacement(
-          b,
-          req,
-          placed,
-          ordered.length - 1 - depth,
-          config,
-          windows,
-          doors,
-          sockets,
-          fans,
-          acUnits,
-          'optimal',
-          tier.bedSideClearanceCm
-        ) -
-        scorePartialPlacement(
-          a,
-          req,
-          placed,
-          ordered.length - 1 - depth,
-          config,
-          windows,
-          doors,
-          sockets,
-          fans,
-          acUnits,
-          'optimal',
-          tier.bedSideClearanceCm
-        )
-    );
+    const scoredValid = valid.map((cand) => ({
+      cand,
+      score: scoreOptimalWithCivilNet(
+        cand,
+        req,
+        placed,
+        ordered.length - 1 - depth,
+        config,
+        windows,
+        doors,
+        sockets,
+        fans,
+        acUnits
+      ),
+    }));
+    scoredValid.sort((a, b) => b.score - a.score);
 
-    const branchLimit = depth === 0 ? 18 : depth <= 2 ? 12 : 8;
-    const pruned = selectDiversifiedSlots(valid, branchLimit);
+    const branchLimit = depth === 0 ? 14 : depth <= 2 ? 10 : 6;
+    const pruned = selectDiversifiedSlots(
+      scoredValid.map((s) => s.cand),
+      branchLimit
+    );
     for (const cand of pruned) {
       dfs(depth + 1, [...placed, cand]);
       if (results.length >= 4 || performance.now() - start > timeBudgetMs) break;
@@ -1193,9 +1235,13 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     },
   ];
 
+  const { windows: featWindows, doors: featDoors, sockets: featSockets, fans: featFans, acUnits: featAcUnits } =
+    convertConfigToUniversalFeatures(config);
+
   const rawApprovedPool: {
     placement: FurnitureSpec[];
     evalResult: ReturnType<typeof evaluateUniversalLayout>;
+    aiScore: number;
     tierIdx: number;
   }[] = [];
 
@@ -1231,10 +1277,12 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     const tierCands: FurnitureSpec[][] = [];
     for (let sIdx = 0; sIdx < strategies.length; sIdx++) {
       if (tierIdx === 0 && sIdx >= 2 && countDistinctInPool() >= 5) break;
-      const biasEnd = tierIdx === 0 && sIdx === 0 ? 4 : 1;
+      const orderedReqs = orderFurnitureRequests(config.furniture, 'optimal', strategies[sIdx]);
+      const baseMap = buildBaseCandidateMap(config, orderedReqs, 'optimal', tier);
+      const biasEnd = tierIdx === 0 && sIdx === 0 ? 3 : 1;
       for (let bias = 0; bias <= biasEnd; bias++) {
-        if (tierIdx === 0 && sIdx === 0 && bias >= 3 && countDistinctInPool() >= 5) break;
-        const sols = runBeamSearch(config, 'optimal', strategies[sIdx], tier, bias, 12);
+        if (tierIdx === 0 && sIdx === 0 && bias >= 2 && countDistinctInPool() >= 5) break;
+        const sols = runBeamSearch(config, 'optimal', strategies[sIdx], tier, bias, 8, baseMap);
         for (const sol of sols.slice(0, 6)) {
           if (isDistinctLayout(sol, tierCands, 0.08)) {
             tierCands.push(sol);
@@ -1252,14 +1300,32 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
           !hasPhysicalFault &&
           res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
         ) {
-          rawApprovedPool.push({ placement: pl, evalResult: res, tierIdx });
+          const aiScore = scoreCompletedLayoutWithCivilNet(
+            pl,
+            config,
+            featWindows,
+            featDoors,
+            featSockets,
+            featFans,
+            featAcUnits
+          );
+          rawApprovedPool.push({ placement: pl, evalResult: res, aiScore, tierIdx });
         } else if (res.evaluated.overlaps.length === 0 && rawApprovedPool.length === 0) {
           const nudged = trySlideRescueLayout(pl, config, tier);
           if (nudged) {
             const nRes = evaluateUniversalLayout(config, nudged, 1, 'approved', 'Candidate', '', screenOpts);
             const nFault = nRes.evaluated.violations.some((v) => v.discipline === 'Physical Geometry');
             if (nRes.evaluated.overlaps.length === 0 && !nFault) {
-              rawApprovedPool.push({ placement: nudged, evalResult: nRes, tierIdx });
+              const aiScore = scoreCompletedLayoutWithCivilNet(
+                nudged,
+                config,
+                featWindows,
+                featDoors,
+                featSockets,
+                featFans,
+                featAcUnits
+              );
+              rawApprovedPool.push({ placement: nudged, evalResult: nRes, aiScore, tierIdx });
             }
           }
         }
@@ -1268,7 +1334,7 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
 
     // If beam yields 0 valid walkable candidates in this tier, run backtracking DFS + slide rescue
     if (rawApprovedPool.length === 0) {
-      const rescued = runBacktrackingRescue(config, tier, 220);
+      const rescued = runBacktrackingRescue(config, tier, 240);
       for (const pl of rescued) {
         const res = evaluateUniversalLayout(config, pl, 1, 'approved', 'Candidate', '', screenOpts);
         const hasPhysicalFault = res.evaluated.violations.some(
@@ -1279,7 +1345,16 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
           !hasPhysicalFault &&
           res.evaluated.layout.engineering_metrics.door_c_left_swing_clear
         ) {
-          rawApprovedPool.push({ placement: pl, evalResult: res, tierIdx });
+          const aiScore = scoreCompletedLayoutWithCivilNet(
+            pl,
+            config,
+            featWindows,
+            featDoors,
+            featSockets,
+            featFans,
+            featAcUnits
+          );
+          rawApprovedPool.push({ placement: pl, evalResult: res, aiScore, tierIdx });
         }
       }
     }
@@ -1290,9 +1365,12 @@ export function solveCustomRoomProject(config: CustomRoomProjectConfig): SolvedP
     }
   }
 
-  rawApprovedPool.sort(
-    (a, b) => b.evalResult.evaluated.metrics.scienceScore - a.evalResult.evaluated.metrics.scienceScore
-  );
+  // Final Rank #1-#5 selection is 100% determined by CivilNet-Spatial neural composite score
+  rawApprovedPool.sort((a, b) => {
+    const diff = b.aiScore - a.aiScore;
+    if (Math.abs(diff) > 1e-4) return diff;
+    return b.evalResult.evaluated.metrics.scienceScore - a.evalResult.evaluated.metrics.scienceScore;
+  });
 
   const selectedApproved: typeof rawApprovedPool = [];
   for (const item of rawApprovedPool) {

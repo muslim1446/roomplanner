@@ -106,7 +106,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
 }) => {
   const [confirmStartOver, setConfirmStartOver] = useState(false);
   const [hasCustomWeights, setHasCustomWeights] = useState<boolean>(
-    () => getCivilNetRuntimeInfo().source === 'laptop_trained'
+    () => getCivilNetRuntimeInfo().isCustomUpload
   );
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
 
@@ -124,7 +124,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
       setCustomCivilNetWeights(parsed);
       setHasCustomWeights(true);
       onAiWeightsChanged?.();
-      notify?.('Laptop-trained AI model loaded in your browser.');
+      notify?.('Custom laptop-trained AI weights loaded in your browser.');
     } catch {
       notify?.('Could not read that JSON file. Choose spatial_civilization_ai.json.');
     }
@@ -134,7 +134,7 @@ export const ReviewStep: React.FC<ReviewStepProps> = ({
     resetCivilNetToBuiltin();
     setHasCustomWeights(false);
     onAiWeightsChanged?.();
-    notify?.('Switched back to built-in spatial model.');
+    notify?.('Restored built-in laptop-trained spatial AI.');
   };
 
   const readiness = useMemo(() => getRoomReadiness(draft), [draft]);

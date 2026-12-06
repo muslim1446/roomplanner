@@ -1,3 +1,4 @@
+import trainedCivilNetWeightsJson from '../data/trainedCivilNetWeights.json';
 import type { CustomRoomProjectConfig, FurnitureRequestItem } from '../types/roomConfig';
 import {
   FurnitureSpec,
@@ -6,9 +7,7 @@ import {
   UniversalWallDoor,
   UniversalWallSocket,
   UniversalWallWindow,
-  getBedSideAccessZones,
   measureFrontClearanceCm,
-  rectsOverlap,
 } from './roomMath';
 import { getBackedWall, resolveCanonicalFrontAndDepthCm } from './humanCirculation';
 
@@ -73,7 +72,8 @@ export interface CivilNetPrediction {
 
 export interface CivilNetRuntimeInfo {
   modelVersion: string;
-  source: 'builtin' | 'laptop_trained';
+  source: 'laptop_trained';
+  isCustomUpload: boolean;
   trainedOn: string;
   paramCount: number;
   backend: 'webgpu' | 'cpu_float32';
@@ -127,110 +127,6 @@ function sigmoid(x: number): number {
   return 1 / (1 + Math.exp(-x));
 }
 
-/**
- * Deterministic architectural baseline weights for CivilNet-Spatial v1
- * so first-load inference works synchronously at zero latency, and can be
- * hot-swapped with laptop-trained weights from train_spatial_ai.py.
- */
-function buildBaselineWeights(): CivilNetWeightsJSON {
-  const I = CIVILNET_INPUT_DIM;
-  const H = CIVILNET_HIDDEN_DIM;
-  const P = CIVILNET_PROJ_DIM;
-  const O = CIVILNET_OUTPUT_DIM;
-
-  const zeros = (n: number) => new Array<number>(n).fill(0);
-  const ones = (n: number) => new Array<number>(n).fill(1);
-
-  const fc1_w = zeros(H * I);
-  const fc1_b = zeros(H);
-  const ln1_g = ones(H);
-  const ln1_b = zeros(H);
-  const r1_w1 = zeros(H * H);
-  const r1_b1 = zeros(H);
-  const r1_ln1_g = ones(H);
-  const r1_ln1_b = zeros(H);
-  const r1_w2 = zeros(H * H);
-  const r1_b2 = zeros(H);
-  const r2_w1 = zeros(H * H);
-  const r2_b1 = zeros(H);
-  const r2_ln1_g = ones(H);
-  const r2_ln1_b = zeros(H);
-  const r2_w2 = zeros(H * H);
-  const r2_b2 = zeros(H);
-  const proj_w = zeros(P * H);
-  const proj_b = zeros(P);
-  const out_w = zeros(O * P);
-  const out_b = zeros(O);
-
-  // Encode clean civilization/ergonomic/aesthetic linear-residual basis in initial channels
-  // Channel 0..47 pass normalized signals through residual channels into the 3 output heads.
-  for (let i = 0; i < I; i++) {
-    fc1_w[i * I + i] = 1.6;
-  }
-  for (let h = 0; h < Math.min(P, H); h++) {
-    proj_w[h * H + h] = 1.0;
-  }
-
-  // Head 0: Civilization Sense (back-to-wall, wide-front doors, no front wall trap, bed access, no feet-at-wardrobe, preferred wall)
-  out_w[0 * P + 22] = 2.4;  // front_is_wide
-  out_w[0 * P + 26] = 2.1;  // back_against_wall
-  out_w[0 * P + 28] = -3.4; // front_faces_wall_trap
-  out_w[0 * P + 29] = 1.4;  // front_clearance_ratio
-  out_w[0 * P + 32] = -0.9; // in_door_sightline
-  out_w[0 * P + 33] = -2.0; // blocks_window_tall
-  out_w[0 * P + 36] = -1.2; // wet_wall_touch
-  out_w[0 * P + 40] = -1.8; // feet_face_wardrobe_proxy
-  out_w[0 * P + 41] = 1.9;  // bed_side_access_ratio
-  out_w[0 * P + 47] = 1.3;  // preferred_wall_match
-  out_b[0] = -1.4;
-
-  // Head 1: Aesthetic & Ergonomic Harmony (wall line alignment, corner snugness, central floor preserved, fan cooling, socket reach, nightstand/TV alignment)
-  out_w[1 * P + 26] = 1.3;  // back_against_wall
-  out_w[1 * P + 27] = 0.7;  // side_against_wall
-  out_w[1 * P + 33] = -1.6; // blocks_window_tall
-  out_w[1 * P + 35] = -1.1; // local_rh_norm
-  out_w[1 * P + 37] = -1.1; // socket_dist_norm
-  out_w[1 * P + 38] = -0.9; // fan_dist_norm
-  out_w[1 * P + 39] = -1.3; // ac_draft_on_head
-  out_w[1 * P + 44] = 1.2;  // shares_wall_line_with_placed
-  out_w[1 * P + 45] = 1.4;  // adjacency_to_bed_head
-  out_w[1 * P + 46] = 1.2;  // central_floor_preserved
-  out_b[1] = -0.5;
-
-  // Head 2: Future Packability (corner/perimeter snugness preserves center, avoids blocking remaining items)
-  out_w[2 * P + 26] = 1.4;
-  out_w[2 * P + 27] = 1.1;
-  out_w[2 * P + 30] = -1.3; // min_wall_dist_norm
-  out_w[2 * P + 41] = 1.2;
-  out_w[2 * P + 44] = 1.0;
-  out_w[2 * P + 46] = 1.6;
-  out_b[2] = -0.8;
-
-  const normMean = new Array<number>(I).fill(0);
-  const normStd = new Array<number>(I).fill(1);
-  const paramCount =
-    fc1_w.length + fc1_b.length + ln1_g.length + ln1_b.length +
-    r1_w1.length + r1_b1.length + r1_ln1_g.length + r1_ln1_b.length + r1_w2.length + r1_b2.length +
-    r2_w1.length + r2_b1.length + r2_ln1_g.length + r2_ln1_b.length + r2_w2.length + r2_b2.length +
-    proj_w.length + proj_b.length + out_w.length + out_b.length;
-
-  return {
-    format: 'civilnet-spatial-v1',
-    version: '1.0.0-baseline',
-    trainedOn: 'Built-in Architectural Civilization Prior (Upload laptop-trained weights to upgrade)',
-    paramCount,
-    dims: { input: I, hidden: H, proj: P, output: O },
-    normMean,
-    normStd,
-    layers: {
-      fc1_w, fc1_b, ln1_g, ln1_b,
-      r1_w1, r1_b1, r1_ln1_g, r1_ln1_b, r1_w2, r1_b2,
-      r2_w1, r2_b1, r2_ln1_g, r2_ln1_b, r2_w2, r2_b2,
-      proj_w, proj_b, out_w, out_b,
-    },
-  };
-}
-
 function compileWeights(json: CivilNetWeightsJSON): CompiledCivilNet {
   const L = json.layers;
   return {
@@ -279,28 +175,43 @@ export function validateCivilNetWeightsJSON(raw: unknown): raw is CivilNetWeight
     obj.normStd.length === CIVILNET_INPUT_DIM &&
     Array.isArray(L.fc1_w) &&
     L.fc1_w.length === CIVILNET_HIDDEN_DIM * CIVILNET_INPUT_DIM &&
+    Array.isArray(L.r1_w1) &&
+    L.r1_w1.length === CIVILNET_HIDDEN_DIM * CIVILNET_HIDDEN_DIM &&
+    Array.isArray(L.r2_w2) &&
+    L.r2_w2.length === CIVILNET_HIDDEN_DIM * CIVILNET_HIDDEN_DIM &&
+    Array.isArray(L.proj_w) &&
+    L.proj_w.length === CIVILNET_PROJ_DIM * CIVILNET_HIDDEN_DIM &&
     Array.isArray(L.out_w) &&
     L.out_w.length === CIVILNET_OUTPUT_DIM * CIVILNET_PROJ_DIM
   );
 }
 
-let activeSource: 'builtin' | 'laptop_trained' = 'builtin';
+function loadBundledLaptopTrainedModel(): CompiledCivilNet {
+  if (!validateCivilNetWeightsJSON(trainedCivilNetWeightsJson)) {
+    throw new Error('Bundled laptop-trained CivilNet-Spatial weights failed schema validation.');
+  }
+  return compileWeights(trainedCivilNetWeightsJson);
+}
+
+const BUNDLED_MODEL: CompiledCivilNet = loadBundledLaptopTrainedModel();
+let isCustomOverride = false;
 let activeModel: CompiledCivilNet = (() => {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const saved = window.localStorage.getItem(CUSTOM_WEIGHTS_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (validateCivilNetWeightsJSON(parsed)) {
-          activeSource = 'laptop_trained';
+        if (validateCivilNetWeightsJSON(parsed) && !parsed.version.includes('baseline')) {
+          isCustomOverride = true;
           return compileWeights(parsed);
         }
+        window.localStorage.removeItem(CUSTOM_WEIGHTS_STORAGE_KEY);
       }
     }
   } catch {
-    // Ignore storage read errors and fall back to built-in weights
+    // Ignore storage read errors and use bundled laptop-trained model
   }
-  return compileWeights(buildBaselineWeights());
+  return BUNDLED_MODEL;
 })();
 
 let webGpuReady = false;
@@ -311,7 +222,7 @@ export function setCustomCivilNetWeights(json: CivilNetWeightsJSON): CivilNetRun
     throw new Error('Invalid CivilNet-Spatial v1 weights file.');
   }
   activeModel = compileWeights(json);
-  activeSource = 'laptop_trained';
+  isCustomOverride = true;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(CUSTOM_WEIGHTS_STORAGE_KEY, JSON.stringify(json));
@@ -323,8 +234,8 @@ export function setCustomCivilNetWeights(json: CivilNetWeightsJSON): CivilNetRun
 }
 
 export function resetCivilNetToBuiltin(): CivilNetRuntimeInfo {
-  activeModel = compileWeights(buildBaselineWeights());
-  activeSource = 'builtin';
+  activeModel = BUNDLED_MODEL;
+  isCustomOverride = false;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(CUSTOM_WEIGHTS_STORAGE_KEY);
@@ -336,26 +247,18 @@ export function resetCivilNetToBuiltin(): CivilNetRuntimeInfo {
 }
 
 export async function tryLoadPublicLaptopWeights(): Promise<boolean> {
-  if (activeSource === 'laptop_trained') return true;
-  if (typeof fetch === 'undefined') return false;
-  try {
-    const res = await fetch('/models/spatial_civilization_ai.json', { cache: 'no-store' });
-    if (!res.ok) return false;
-    const json = await res.json();
-    if (!validateCivilNetWeightsJSON(json)) return false;
-    activeModel = compileWeights(json);
-    activeSource = json.version.includes('baseline') ? 'builtin' : 'laptop_trained';
-    return true;
-  } catch {
-    return false;
-  }
+  // Laptop-trained weights are compiled synchronously into the bundle; nothing async required unless user overrides.
+  return true;
 }
 
 export async function initWebGPUAccelerator(): Promise<boolean> {
   if (webGpuAttempted) return webGpuReady;
   webGpuAttempted = true;
   try {
-    const nav = typeof navigator !== 'undefined' ? (navigator as unknown as { gpu?: { requestAdapter: () => Promise<unknown> } }) : null;
+    const nav =
+      typeof navigator !== 'undefined'
+        ? (navigator as unknown as { gpu?: { requestAdapter: () => Promise<unknown> } })
+        : null;
     if (!nav?.gpu) return false;
     const adapter = await nav.gpu.requestAdapter();
     webGpuReady = Boolean(adapter);
@@ -369,7 +272,8 @@ export async function initWebGPUAccelerator(): Promise<boolean> {
 export function getCivilNetRuntimeInfo(): CivilNetRuntimeInfo {
   return {
     modelVersion: activeModel.version,
-    source: activeSource,
+    source: 'laptop_trained',
+    isCustomUpload: isCustomOverride,
     trainedOn: activeModel.trainedOn,
     paramCount: activeModel.paramCount,
     backend: webGpuReady ? 'webgpu' : 'cpu_float32',
@@ -397,7 +301,7 @@ fn silu(x: f32) -> f32 {
 }
 `;
 
-// Reusable scratch buffers to keep zero GC allocations during fast beam/annealing loops
+// Reusable scratch buffers for zero-GC neural inference
 const scratchIn = new Float32Array(CIVILNET_INPUT_DIM);
 const scratchH1 = new Float32Array(CIVILNET_HIDDEN_DIM);
 const scratchH2 = new Float32Array(CIVILNET_HIDDEN_DIM);
@@ -419,6 +323,7 @@ function layerNormInPlace(vec: Float32Array, gamma: Float32Array, beta: Float32A
   }
 }
 
+// 4-way unrolled dot product for high-throughput Float32 CPU execution
 function linearLayer(
   input: Float32Array,
   w: Float32Array,
@@ -427,20 +332,30 @@ function linearLayer(
   inDim: number,
   outDim: number
 ): void {
+  const unrollLimit = inDim & ~3;
   for (let o = 0; o < outDim; o++) {
-    let acc = b[o];
+    let acc0 = b[o];
+    let acc1 = 0;
+    let acc2 = 0;
+    let acc3 = 0;
     const rowOffset = o * inDim;
-    for (let i = 0; i < inDim; i++) {
+    let i = 0;
+    for (; i < unrollLimit; i += 4) {
+      const idx = rowOffset + i;
+      acc0 += w[idx] * input[i];
+      acc1 += w[idx + 1] * input[i + 1];
+      acc2 += w[idx + 2] * input[i + 2];
+      acc3 += w[idx + 3] * input[i + 3];
+    }
+    let acc = acc0 + acc1 + acc2 + acc3;
+    for (; i < inDim; i++) {
       acc += w[rowOffset + i] * input[i];
     }
     out[o] = acc;
   }
 }
 
-/**
- * Ultra-fast vectorized Float32 neural forward pass (<0.01ms per candidate).
- */
-export function inferCivilNetFromFeatures(features: Float32Array): CivilNetPrediction {
+function runForwardPass(features: Float32Array): void {
   const m = activeModel;
   const I = CIVILNET_INPUT_DIM;
   const H = CIVILNET_HIDDEN_DIM;
@@ -469,10 +384,14 @@ export function inferCivilNetFromFeatures(features: Float32Array): CivilNetPredi
   linearLayer(scratchH2, m.r2W2, m.r2B2, scratchTmp, H, H);
   for (let i = 0; i < H; i++) scratchH1[i] += scratchTmp[i];
 
-  // Projection + 3 Heads
+  // Projection
   linearLayer(scratchH1, m.projW, m.projB, scratchProj, H, P);
   for (let i = 0; i < P; i++) scratchProj[i] = silu(scratchProj[i]);
+}
 
+function decodeHeads(): CivilNetPrediction {
+  const m = activeModel;
+  const P = CIVILNET_PROJ_DIM;
   let o0 = m.outB[0];
   let o1 = m.outB[1];
   let o2 = m.outB[2];
@@ -497,6 +416,29 @@ export function inferCivilNetFromFeatures(features: Float32Array): CivilNetPredi
   };
 }
 
+function decodeCompositeScalar(): number {
+  const m = activeModel;
+  const P = CIVILNET_PROJ_DIM;
+  let o0 = m.outB[0];
+  let o1 = m.outB[1];
+  let o2 = m.outB[2];
+  for (let i = 0; i < P; i++) {
+    const pv = scratchProj[i];
+    o0 += m.outW[i] * pv;
+    o1 += m.outW[P + i] * pv;
+    o2 += m.outW[2 * P + i] * pv;
+  }
+  return sigmoid(o0) * 46 + sigmoid(o1) * 32 + sigmoid(o2) * 22;
+}
+
+/**
+ * Vectorized Float32 forward pass returning all 3 trained architectural heads + composite.
+ */
+export function inferCivilNetFromFeatures(features: Float32Array): CivilNetPrediction {
+  runForwardPass(features);
+  return decodeHeads();
+}
+
 export interface FeatureExtractionContext {
   config: CustomRoomProjectConfig;
   req: FurnitureRequestItem;
@@ -513,22 +455,46 @@ export interface FeatureExtractionContext {
 
 const featOut = new Float32Array(CIVILNET_INPUT_DIM);
 
+function rectsOverlapRaw(
+  ax0: number,
+  ay0: number,
+  ax1: number,
+  ay1: number,
+  bx0: number,
+  by0: number,
+  bx1: number,
+  by1: number
+): boolean {
+  const eps = 1e-4;
+  return ax0 < bx1 - eps && ax1 > bx0 + eps && ay0 < by1 - eps && ay1 > by0 + eps;
+}
+
 /**
  * Extracts the exact 48-dimensional scale-invariant Human Civilization + Physics feature vector.
- * Matches training/train_spatial_ai.py feature schema 1-for-1.
+ * Zero heap allocations per call. Matches training/train_spatial_ai.py schema 1-for-1.
  */
 export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32Array {
   const { config, req, cand, placed, remainingCount, localRh, windows, doors, sockets, fans, acUnits } = ctx;
   const { width_cm, length_cm, tile_cm } = config.room;
-  const W_u = width_cm / Math.max(1, tile_cm);
-  const L_u = length_cm / Math.max(1, tile_cm);
+  const safeTile = Math.max(1, tile_cm);
+  const W_u = width_cm / safeTile;
+  const L_u = length_cm / safeTile;
   const roomArea = Math.max(1, width_cm * length_cm);
-  const totalFurnArea = config.furniture.reduce((s, f) => s + f.width_cm * f.length_cm, 0);
+
+  let totalFurnArea = 0;
+  for (let i = 0; i < config.furniture.length; i++) {
+    const f = config.furniture[i];
+    totalFurnArea += f.width_cm * f.length_cm;
+  }
 
   const itemWcm = cand.w_u * tile_cm;
   const itemHcm = cand.h_u * tile_cm;
-  const cxCm = ((cand.x0_u + cand.x1_u) / 2) * tile_cm;
-  const cyCm = ((cand.y0_u + cand.y1_u) / 2) * tile_cm;
+  const candX0cm = cand.x0_u * tile_cm;
+  const candY0cm = cand.y0_u * tile_cm;
+  const candX1cm = cand.x1_u * tile_cm;
+  const candY1cm = cand.y1_u * tile_cm;
+  const cxCm = (candX0cm + candX1cm) * 0.5;
+  const cyCm = (candY0cm + candY1cm) * 0.5;
 
   featOut.fill(0);
 
@@ -563,7 +529,12 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
   featOut[19] = clamp(itemHcm / Math.max(1, length_cm), 0, 1);
   featOut[20] = clamp(cand.z_cm / 240, 0, 1);
   featOut[21] = clamp((itemWcm * itemHcm) / roomArea, 0, 1);
-  featOut[22] = cat === 'sleep' ? 1 : (placedFrontCm >= Math.min(frontCm, placedDepthCm) * 0.95 && placedFrontCm >= placedDepthCm * 0.92 ? 1 : 0);
+  featOut[22] =
+    cat === 'sleep'
+      ? 1
+      : placedFrontCm >= Math.min(frontCm, placedDepthCm) * 0.95 && placedFrontCm >= placedDepthCm * 0.92
+        ? 1
+        : 0;
   featOut[23] = req.mustTouchWall ? 1 : 0;
 
   // Pose & Wall-backing civilization features [24..30]
@@ -572,49 +543,54 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
 
   const backGapCm =
     cand.front_dir === 'N'
-      ? cand.y0_u * tile_cm
+      ? candY0cm
       : cand.front_dir === 'S'
-        ? length_cm - cand.y1_u * tile_cm
+        ? length_cm - candY1cm
         : cand.front_dir === 'E'
-          ? cand.x0_u * tile_cm
-          : width_cm - cand.x1_u * tile_cm;
+          ? candX0cm
+          : width_cm - candX1cm;
   featOut[26] = clamp(1 - Math.max(0, backGapCm) / 40, 0, 1);
 
   const minSideGapCm =
     cand.front_dir === 'N' || cand.front_dir === 'S'
-      ? Math.min(cand.x0_u * tile_cm, width_cm - cand.x1_u * tile_cm)
-      : Math.min(cand.y0_u * tile_cm, length_cm - cand.y1_u * tile_cm);
+      ? Math.min(candX0cm, width_cm - candX1cm)
+      : Math.min(candY0cm, length_cm - candY1cm);
   featOut[27] = clamp(1 - Math.max(0, minSideGapCm) / 35, 0, 1);
 
   const frontWallDistCm =
     cand.front_dir === 'N'
-      ? length_cm - cand.y1_u * tile_cm
+      ? length_cm - candY1cm
       : cand.front_dir === 'S'
-        ? cand.y0_u * tile_cm
+        ? candY0cm
         : cand.front_dir === 'E'
-          ? width_cm - cand.x1_u * tile_cm
-          : cand.x0_u * tile_cm;
+          ? width_cm - candX1cm
+          : candX0cm;
   const frontActualClearCm = measureFrontClearanceCm(cand, placed, W_u, L_u, tile_cm, 4, 240);
   const reqClr = Math.max(35, cand.clearance_cm || 45);
   featOut[28] = frontWallDistCm < reqClr * 0.7 || frontActualClearCm < reqClr * 0.65 ? 1 : 0;
   featOut[29] = clamp(frontActualClearCm / Math.max(60, reqClr), 0, 2) / 2;
 
   const minWallDistCm = Math.min(
-    cand.x0_u * tile_cm,
-    cand.y0_u * tile_cm,
-    width_cm - cand.x1_u * tile_cm,
-    length_cm - cand.y1_u * tile_cm
+    candX0cm,
+    candY0cm,
+    width_cm - candX1cm,
+    length_cm - candY1cm
   );
   featOut[30] = clamp(minWallDistCm / 150, 0, 1);
 
   // Doors, Windows, Moisture, Power, Thermal [31..40]
   let minDoorDist = 400;
   let inDoorSight = 0;
-  for (const d of doors) {
-    if (d.swing === 'unused_closed') continue;
-    const dcx = ((d.x0_u + d.x1_u) / 2) * tile_cm;
-    const dcy = ((d.y0_u + d.y1_u) / 2) * tile_cm;
+  let touchesWetDoor = false;
+  for (let i = 0; i < doors.length; i++) {
+    const d = doors[i];
+    const dcx = ((d.x0_u + d.x1_u) * 0.5) * tile_cm;
+    const dcy = ((d.y0_u + d.y1_u) * 0.5) * tile_cm;
     const dist = Math.hypot(cxCm - dcx, cyCm - dcy);
+    if (d.emitsMoisture && dist < 110) {
+      touchesWetDoor = true;
+    }
+    if (d.swing === 'unused_closed') continue;
     if (dist < minDoorDist) minDoorDist = dist;
     if (d.role === 'main_entrance' && dist < 200) {
       if (
@@ -637,11 +613,12 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
 
   let minWinDist = 400;
   let blocksWinTall = 0;
-  for (const w of windows) {
-    const wx = ((w.x0_u + w.x1_u) / 2) * tile_cm;
-    const wy = ((w.y0_u + w.y1_u) / 2) * tile_cm;
-    const dx = Math.max(cand.x0_u * tile_cm, Math.min(wx, cand.x1_u * tile_cm)) - wx;
-    const dy = Math.max(cand.y0_u * tile_cm, Math.min(wy, cand.y1_u * tile_cm)) - wy;
+  for (let i = 0; i < windows.length; i++) {
+    const w = windows[i];
+    const wx = ((w.x0_u + w.x1_u) * 0.5) * tile_cm;
+    const wy = ((w.y0_u + w.y1_u) * 0.5) * tile_cm;
+    const dx = Math.max(candX0cm, Math.min(wx, candX1cm)) - wx;
+    const dy = Math.max(candY0cm, Math.min(wy, candY1cm)) - wy;
     const edgeDist = Math.hypot(dx, dy);
     if (edgeDist < minWinDist) minWinDist = edgeDist;
     if (cand.z_cm > w.sill_cm && edgeDist < 65) {
@@ -653,13 +630,7 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
   featOut[35] = clamp((localRh - 35) / 55, 0, 1);
 
   const backedWall = getBackedWall(cand, W_u, L_u, 0.45);
-  const touchesWet =
-    (backedWall && config.room.exteriorWetWalls[backedWall]) ||
-    doors.some(
-      (d) =>
-        d.emitsMoisture &&
-        Math.hypot(cxCm - ((d.x0_u + d.x1_u) / 2) * tile_cm, cyCm - ((d.y0_u + d.y1_u) / 2) * tile_cm) < 110
-    );
+  const touchesWet = (backedWall !== null && config.room.exteriorWetWalls[backedWall]) || touchesWetDoor;
   featOut[36] = touchesWet ? 1 : 0;
 
   if (sockets.length > 0) {
@@ -668,8 +639,8 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
       const sk = sockets[i];
       const sx = sk.x_u * tile_cm;
       const sy = sk.y_u * tile_cm;
-      const dx = Math.max(cand.x0_u * tile_cm, Math.min(sx, cand.x1_u * tile_cm)) - sx;
-      const dy = Math.max(cand.y0_u * tile_cm, Math.min(sy, cand.y1_u * tile_cm)) - sy;
+      const dx = Math.max(candX0cm, Math.min(sx, candX1cm)) - sx;
+      const dy = Math.max(candY0cm, Math.min(sy, candY1cm)) - sy;
       const d = Math.hypot(dx, dy);
       if (d < sd) sd = d;
     }
@@ -691,49 +662,133 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
 
   let acDraft = 0;
   if (cat === 'sleep' && acUnits.length > 0 && config.standards.avoidAcDraftOnHead) {
-    const headX = cand.front_dir === 'W' ? cand.x1_u * tile_cm : cand.front_dir === 'E' ? cand.x0_u * tile_cm : cxCm;
-    const headY = cand.front_dir === 'S' ? cand.y1_u * tile_cm : cand.front_dir === 'N' ? cand.y0_u * tile_cm : cyCm;
-    for (const ac of acUnits) {
-      const acx = ((ac.x0_u + ac.x1_u) / 2) * tile_cm;
-      const acy = ((ac.y0_u + ac.y1_u) / 2) * tile_cm;
+    const headX = cand.front_dir === 'W' ? candX1cm : cand.front_dir === 'E' ? candX0cm : cxCm;
+    const headY = cand.front_dir === 'S' ? candY1cm : cand.front_dir === 'N' ? candY0cm : cyCm;
+    for (let i = 0; i < acUnits.length; i++) {
+      const ac = acUnits[i];
+      const acx = ((ac.x0_u + ac.x1_u) * 0.5) * tile_cm;
+      const acy = ((ac.y0_u + ac.y1_u) * 0.5) * tile_cm;
       if (Math.hypot(headX - acx, headY - acy) < Math.min(180, ac.throw_cm * 0.65)) {
         acDraft = 1;
+        break;
       }
     }
   }
   featOut[39] = acDraft;
 
   // Bed/Wardrobe sightline & side access [40..41]
-  const bed = cat === 'sleep' ? cand : placed.find((p) => p.category === 'sleep');
+  let bed: FurnitureSpec | undefined = cat === 'sleep' ? cand : undefined;
+  if (!bed) {
+    for (let i = 0; i < placed.length; i++) {
+      if (placed[i].category === 'sleep') {
+        bed = placed[i];
+        break;
+      }
+    }
+  }
+
   let feetWard = 0;
   let bedAccessRatio = 1;
   if (bed) {
-    const tallItems = cat === 'sleep' ? placed.filter((p) => p.z_cm >= 140) : cand.z_cm >= 140 ? [cand] : [];
-    for (const w of tallItems) {
+    if (cat === 'sleep') {
+      for (let i = 0; i < placed.length; i++) {
+        const w = placed[i];
+        if (w.z_cm < 140) continue;
+        if (
+          (bed.front_dir === 'W' && w.x1_u <= bed.x0_u + 0.05 && !(w.y1_u <= bed.y0_u + 0.05 || w.y0_u >= bed.y1_u - 0.05)) ||
+          (bed.front_dir === 'E' && w.x0_u >= bed.x1_u - 0.05 && !(w.y1_u <= bed.y0_u + 0.05 || w.y0_u >= bed.y1_u - 0.05)) ||
+          (bed.front_dir === 'S' && w.y1_u <= bed.y0_u + 0.05 && !(w.x1_u <= bed.x0_u + 0.05 || w.x0_u >= bed.x1_u - 0.05)) ||
+          (bed.front_dir === 'N' && w.y0_u >= bed.y1_u - 0.05 && !(w.x1_u <= bed.x0_u + 0.05 || w.x0_u >= bed.x1_u - 0.05))
+        ) {
+          feetWard = 1;
+          break;
+        }
+      }
+    } else if (cand.z_cm >= 140) {
       if (
-        (bed.front_dir === 'W' && w.x1_u <= bed.x0_u + 0.05 && !(w.y1_u <= bed.y0_u + 0.05 || w.y0_u >= bed.y1_u - 0.05)) ||
-        (bed.front_dir === 'E' && w.x0_u >= bed.x1_u - 0.05 && !(w.y1_u <= bed.y0_u + 0.05 || w.y0_u >= bed.y1_u - 0.05)) ||
-        (bed.front_dir === 'S' && w.y1_u <= bed.y0_u + 0.05 && !(w.x1_u <= bed.x0_u + 0.05 || w.x0_u >= bed.x1_u - 0.05)) ||
-        (bed.front_dir === 'N' && w.y0_u >= bed.y1_u - 0.05 && !(w.x1_u <= bed.x0_u + 0.05 || w.x0_u >= bed.x1_u - 0.05))
+        (bed.front_dir === 'W' && cand.x1_u <= bed.x0_u + 0.05 && !(cand.y1_u <= bed.y0_u + 0.05 || cand.y0_u >= bed.y1_u - 0.05)) ||
+        (bed.front_dir === 'E' && cand.x0_u >= bed.x1_u - 0.05 && !(cand.y1_u <= bed.y0_u + 0.05 || cand.y0_u >= bed.y1_u - 0.05)) ||
+        (bed.front_dir === 'S' && cand.y1_u <= bed.y0_u + 0.05 && !(cand.x1_u <= bed.x0_u + 0.05 || cand.x0_u >= bed.x1_u - 0.05)) ||
+        (bed.front_dir === 'N' && cand.y0_u >= bed.y1_u - 0.05 && !(cand.x1_u <= bed.x0_u + 0.05 || cand.x0_u >= bed.x1_u - 0.05))
       ) {
         feetWard = 1;
       }
     }
+
     const reqSides = config.standards.occupantCount >= 2 || config.standards.requireDualBedSideAccess ? 2 : 1;
     const clrCm = Math.max(42, Math.min(60, config.standards.corridorMin_cm || 50));
-    const zones = getBedSideAccessZones(bed, clrCm, tile_cm);
+    const dU = clrCm / safeTile;
+
+    let z1x0 = 0;
+    let z1y0 = 0;
+    let z1x1 = 0;
+    let z1y1 = 0;
+    let z2x0 = 0;
+    let z2y0 = 0;
+    let z2x1 = 0;
+    let z2y1 = 0;
+    if (bed.front_dir === 'W' || bed.front_dir === 'E') {
+      z1x0 = bed.x0_u; z1y0 = bed.y0_u - dU; z1x1 = bed.x1_u; z1y1 = bed.y0_u;
+      z2x0 = bed.x0_u; z2y0 = bed.y1_u;      z2x1 = bed.x1_u; z2y1 = bed.y1_u + dU;
+    } else {
+      z1x0 = bed.x0_u - dU; z1y0 = bed.y0_u; z1x1 = bed.x0_u;      z1y1 = bed.y1_u;
+      z2x0 = bed.x1_u;      z2y0 = bed.y0_u; z2x1 = bed.x1_u + dU; z2y1 = bed.y1_u;
+    }
+
     if (cat === 'sleep') {
-      const clearCount = zones.filter(
-        ({ rect }) =>
-          rect.x0_u >= -1e-4 &&
-          rect.y0_u >= -1e-4 &&
-          rect.x1_u <= W_u + 1e-4 &&
-          rect.y1_u <= L_u + 1e-4 &&
-          !placed.some((p) => rectsOverlap(rect, p))
-      ).length;
+      let clearCount = 0;
+      if (z1x0 >= -1e-4 && z1y0 >= -1e-4 && z1x1 <= W_u + 1e-4 && z1y1 <= L_u + 1e-4) {
+        let hit = false;
+        for (let i = 0; i < placed.length; i++) {
+          const p = placed[i];
+          if (rectsOverlapRaw(z1x0, z1y0, z1x1, z1y1, p.x0_u, p.y0_u, p.x1_u, p.y1_u)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) clearCount++;
+      }
+      if (z2x0 >= -1e-4 && z2y0 >= -1e-4 && z2x1 <= W_u + 1e-4 && z2y1 <= L_u + 1e-4) {
+        let hit = false;
+        for (let i = 0; i < placed.length; i++) {
+          const p = placed[i];
+          if (rectsOverlapRaw(z2x0, z2y0, z2x1, z2y1, p.x0_u, p.y0_u, p.x1_u, p.y1_u)) {
+            hit = true;
+            break;
+          }
+        }
+        if (!hit) clearCount++;
+      }
       bedAccessRatio = clamp(clearCount / reqSides, 0, 1);
     } else {
-      bedAccessRatio = zones.some(({ rect }) => rectsOverlap(cand, rect)) ? 0 : 1;
+      let clearCount = 0;
+      if (z1x0 >= -1e-4 && z1y0 >= -1e-4 && z1x1 <= W_u + 1e-4 && z1y1 <= L_u + 1e-4) {
+        let hit = rectsOverlapRaw(cand.x0_u, cand.y0_u, cand.x1_u, cand.y1_u, z1x0, z1y0, z1x1, z1y1);
+        if (!hit) {
+          for (let i = 0; i < placed.length; i++) {
+            const p = placed[i];
+            if (p.id !== bed.id && rectsOverlapRaw(z1x0, z1y0, z1x1, z1y1, p.x0_u, p.y0_u, p.x1_u, p.y1_u)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) clearCount++;
+      }
+      if (z2x0 >= -1e-4 && z2y0 >= -1e-4 && z2x1 <= W_u + 1e-4 && z2y1 <= L_u + 1e-4) {
+        let hit = rectsOverlapRaw(cand.x0_u, cand.y0_u, cand.x1_u, cand.y1_u, z2x0, z2y0, z2x1, z2y1);
+        if (!hit) {
+          for (let i = 0; i < placed.length; i++) {
+            const p = placed[i];
+            if (p.id !== bed.id && rectsOverlapRaw(z2x0, z2y0, z2x1, z2y1, p.x0_u, p.y0_u, p.x1_u, p.y1_u)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+        if (!hit) clearCount++;
+      }
+      bedAccessRatio = clamp(clearCount / reqSides, 0, 1);
     }
   }
   featOut[40] = feetWard;
@@ -742,24 +797,40 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
   // Context packing & visual harmony [42..47]
   featOut[42] = clamp(placed.length / 8, 0, 1);
   featOut[43] = clamp(remainingCount / 8, 0, 1);
-  featOut[44] = placed.some(
-    (p) =>
+
+  let sharesLine = 0;
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i];
+    if (
       Math.abs(p.x0_u - cand.x0_u) < 0.08 ||
       Math.abs(p.x1_u - cand.x1_u) < 0.08 ||
       Math.abs(p.y0_u - cand.y0_u) < 0.08 ||
       Math.abs(p.y1_u - cand.y1_u) < 0.08
-  )
-    ? 1
-    : 0;
+    ) {
+      sharesLine = 1;
+      break;
+    }
+  }
+  featOut[44] = sharesLine;
 
   let adjBed = 0;
   if (bed && cat === 'nightstand') {
-    const headX = bed.front_dir === 'W' ? bed.x1_u * tile_cm : bed.front_dir === 'E' ? bed.x0_u * tile_cm : ((bed.x0_u + bed.x1_u) / 2) * tile_cm;
-    const headY = bed.front_dir === 'S' ? bed.y1_u * tile_cm : bed.front_dir === 'N' ? bed.y0_u * tile_cm : ((bed.y0_u + bed.y1_u) / 2) * tile_cm;
+    const headX =
+      bed.front_dir === 'W'
+        ? bed.x1_u * tile_cm
+        : bed.front_dir === 'E'
+          ? bed.x0_u * tile_cm
+          : ((bed.x0_u + bed.x1_u) * 0.5) * tile_cm;
+    const headY =
+      bed.front_dir === 'S'
+        ? bed.y1_u * tile_cm
+        : bed.front_dir === 'N'
+          ? bed.y0_u * tile_cm
+          : ((bed.y0_u + bed.y1_u) * 0.5) * tile_cm;
     adjBed = Math.exp(-Math.hypot(cxCm - headX, cyCm - headY) / 95);
   } else if (bed && cat === 'tv_console') {
-    const bx = ((bed.x0_u + bed.x1_u) / 2) * tile_cm;
-    const by = ((bed.y0_u + bed.y1_u) / 2) * tile_cm;
+    const bx = ((bed.x0_u + bed.x1_u) * 0.5) * tile_cm;
+    const by = ((bed.y0_u + bed.y1_u) * 0.5) * tile_cm;
     const fx = cand.front_dir === 'E' ? 1 : cand.front_dir === 'W' ? -1 : 0;
     const fy = cand.front_dir === 'N' ? 1 : cand.front_dir === 'S' ? -1 : 0;
     const vx = bx - cxCm;
@@ -786,4 +857,13 @@ export function extractCandidateFeatures(ctx: FeatureExtractionContext): Float32
 export function scoreCandidateWithCivilNet(ctx: FeatureExtractionContext): CivilNetPrediction {
   const feats = extractCandidateFeatures(ctx);
   return inferCivilNetFromFeatures(feats);
+}
+
+/**
+ * Allocation-free fast neural composite score for high-frequency beam search & ranking.
+ */
+export function scoreCandidateScalarWithCivilNet(ctx: FeatureExtractionContext): number {
+  const feats = extractCandidateFeatures(ctx);
+  runForwardPass(feats);
+  return decodeCompositeScalar();
 }

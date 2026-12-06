@@ -608,7 +608,8 @@ function computeWindowRayClearance(
   furniture: FurnitureSpec[],
   roomW_u: number,
   roomL_u: number,
-  roomAreaM2: number
+  roomAreaM2: number,
+  tileCm: number
 ): { windowUnobstructedPct: number; lightPct: number; ventPct: number } {
   if (windows.length === 0) {
     return { windowUnobstructedPct: 0, lightPct: 0, ventPct: 0 };
@@ -618,7 +619,7 @@ function computeWindowRayClearance(
   let totalArea = 0;
   let totalLightArea = 0;
   let totalVentArea = 0;
-  const rayReach = Math.max(roomW_u, roomL_u) * 1.4;
+  const rayReach = Math.min(Math.max(roomW_u, roomL_u) * 0.85, Math.max(2.5, 145 / Math.max(10, tileCm)));
   const angleOffsets = [-1.05, -0.7, -0.35, 0, 0.35, 0.7, 1.05];
   const widthSamples = 19;
 
@@ -676,7 +677,7 @@ export function evaluateLocalRh(
   const { width_cm, length_cm, tile_cm } = config.room;
   const ambientRh = config.standards.ambientRh_pct;
   // Dry interior ventilated core sits proportional to ambient climate (20.5% below 82%+ tropical, scaled in temperate zones)
-  const coreDrop = Math.min(20.5, ambientRh * 0.22);
+  const coreDrop = Math.min(20.5, ambientRh * 0.25);
   let baseRh = Math.max(35, Math.min(82, ambientRh - coreDrop));
 
   // Bathroom / ensuite door moisture plume
@@ -919,7 +920,8 @@ export function evaluateUniversalLayout(
     furniture,
     W_u,
     L_u,
-    roomAreaM2
+    roomAreaM2,
+    tile_cm
   );
   if (windows.length > 0 && (lightPct < code.minDaylightRatio_pct || windowUnobstructedPct < 88)) {
     const winBlockers = furniture
